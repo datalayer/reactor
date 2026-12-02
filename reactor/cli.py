@@ -309,6 +309,36 @@ def alphabetical(cli: Any) -> Any:
     return cli
 
 
+class Typer(typer.Typer):
+    """A Typer application that lists its commands and options alphabetically.
+
+    What every reactor-based command line builds its application from
+    (``from reactor.cli import Typer``), so none has to remember to order its
+    help: the application, each command registered on it and each group added
+    to it list alphabetically at every level — set as they are registered, so a
+    test's ``CliRunner`` sees the order too, and checked again when the
+    application runs (:func:`alphabetical`), for whatever was added after.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["cls"] = _alphabetical_class(kwargs.get("cls"))
+        super().__init__(*args, **kwargs)
+
+    def command(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["cls"] = _alphabetical_command_class(kwargs.get("cls"))
+        return super().command(*args, **kwargs)
+
+    def add_typer(self, typer_instance: typer.Typer, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("cls") is not None:
+            kwargs["cls"] = _alphabetical_class(kwargs["cls"])
+        super().add_typer(typer_instance, *args, **kwargs)
+        alphabetical(typer_instance)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        alphabetical(self)
+        return super().__call__(*args, **kwargs)
+
+
 #: The longest one-line description that does not wrap in a 120-column listing
 #: beside the longest command names in use.
 HELP_LINE_LIMIT = 90
