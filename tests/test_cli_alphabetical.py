@@ -346,3 +346,36 @@ def test_nested_groups_are_checked_and_hidden_commands_are_not():
 
 def test_the_reactor_commands_own_descriptions_keep_the_style():
     assert help_style_violations(reactor_app) == []
+
+
+def test_an_application_of_the_reactor_s_typer_lists_alphabetically_unasked() -> None:
+    """`reactor.cli.Typer`: no call to `alphabetical` needed, at any level."""
+    from reactor.cli import Typer
+
+    cli = Typer(name="agent", no_args_is_help=True)
+
+    @cli.callback()
+    def _options(
+        zeta: bool = typer.Option(False, "--zeta", help="Last."),
+        alpha: bool = typer.Option(False, "--alpha", help="First."),
+    ) -> None:
+        """The host."""
+
+    cli.command("zebra")(_noop)
+    cli.command("apple")(_noop)
+    # A plain Typer group added to it is ordered too.
+    tools = typer.Typer(name="tools", no_args_is_help=True)
+    tools.command("wrench")(_noop)
+    tools.command("anvil")(_noop)
+    cli.add_typer(tools)
+    late = typer.Typer(name="middle")
+    late.command("b")(_noop)
+    late.command("a")(_noop)
+    cli.add_typer(late)
+
+    assert _names(cli) == ["apple", "middle", "tools", "zebra"]
+    assert _names(cli, "tools") == ["anvil", "wrench"]
+    assert _names(cli, "middle") == ["a", "b"]
+    listed = runner.invoke(cli, ["--help"], env={"COLUMNS": "120", "NO_COLOR": "1", "TERM": "dumb"}).stdout
+    assert listed.index("--alpha") < listed.index("--zeta")
+    assert listed.index("apple") < listed.index("zebra")
