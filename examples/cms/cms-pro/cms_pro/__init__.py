@@ -41,7 +41,7 @@ def extension() -> ReactorExtension:
     """The Pro extension: three plugins, both tiers, one wheel."""
     return ReactorExtension(
         manifest=ExtensionManifest(
-            name="Pro",
+            name="cms-pro",
             version="0.1.0",
             display_name="Pro",
             description="The paid tier: an assistant, a product type, and social publishing.",

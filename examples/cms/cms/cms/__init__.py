@@ -41,7 +41,7 @@ def extension() -> ReactorExtension:
     """The Core extension: three plugins, both tiers, one wheel."""
     return ReactorExtension(
         manifest=ExtensionManifest(
-            name="Core",
+            name="cms-core",
             version="0.1.0",
             display_name="Core",
             description="The free tier: markdown tools, a gallery, and an SEO gate.",
