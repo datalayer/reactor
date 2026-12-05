@@ -17,6 +17,9 @@ dependencies = [
   "fastapi>=0.115.0",
   "pluggy>=1.5.0",
   "pydantic>=2.8.0",
+  # Startup output (reactor.console). Typer already brings it; named because
+  # the reactor imports it directly.
+  "rich>=13.0.0",
   # The `reactor` command is a Typer application extensions add commands to.
   # A hard dependency rather than an extra: the console script is part of what
   # this package is, and an install that cannot run it is not a working install.

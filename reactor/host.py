@@ -28,9 +28,12 @@ an octicon id draws. This names the thing the vocabulary already had a word for.
 from __future__ import annotations
 
 import argparse
+import importlib
+import json
 import logging
+import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -38,6 +41,9 @@ from fastapi.responses import FileResponse
 from .extensions import find_share
 from .reactor import PluginPlatform
 from .web import create_reactor_app
+
+if TYPE_CHECKING:
+    import uvicorn
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +58,7 @@ def create_reactor_host(
     title: str = "Datalayer Reactor",
     discover: bool | str = False,
     start: bool = True,
+    announce: Callable[[PluginPlatform, list[str]], None] | None = None,
 ) -> FastAPI:
     """Build an application that serves both a platform and its UI.
 
@@ -67,6 +74,9 @@ def create_reactor_host(
         asked.
     :param start: run the platform's ``start`` hooks. Off for tests that want to
         inspect a composed platform without waking it.
+    :param announce: called with the platform and the extensions discovered,
+        before the platform starts — how a console script shows them (see
+        :func:`reactor.console.print_extensions`). Without it they are logged.
 
     The route order is the part worth reading. Every API path is registered by
     :func:`create_reactor_app` and by the routers a caller mounts; the UI's
@@ -78,7 +88,9 @@ def create_reactor_host(
     if discover:
         group = discover if isinstance(discover, str) else runtime.extension_group
         found = runtime.discover_extensions(group)
-        if found:
+        if announce is not None:
+            announce(runtime, found)
+        elif found:
             logger.info("Discovered extensions: %s", ", ".join(found))
 
     if start:
@@ -245,11 +257,129 @@ def run_reactor_host(
     host: str = "127.0.0.1",
     port: int = 8799,
     reload: bool = False,
+    factory: bool = False,
 ) -> None:
-    """Serve a host with uvicorn — the call every console script was writing."""
+    """Serve a host with uvicorn — the call every console script was writing.
+
+    ``reload`` restarts the server on code changes, which needs the application
+    as an import string (``"package.module:app"``, or a factory with
+    ``factory=True``): an application object cannot be rebuilt in the new
+    process. Asking for it with an object is refused here rather than left to
+    uvicorn, which prints a warning and exits. To reload an application built by
+    a function, serve it with :func:`serve_factory`.
+
+    The address is printed once the socket is bound, so the line is true: a port
+    already taken shows uvicorn's error, never a "Serving on".
+    """
+    import uvicorn
+    from uvicorn.supervisors import ChangeReload
+
+    if reload and not isinstance(app, str):
+        raise ValueError(
+            "reload needs the application as an import string ('package.module:app'); "
+            "serve an application built by a function with reactor.host.serve_factory."
+        )
+    config = uvicorn.Config(app, host=host, port=port, reload=reload, factory=factory)
+    server = announcing_server()(config)
+    try:
+        if config.should_reload:
+            sock = config.bind_socket()
+            ChangeReload(config, target=server.run, sockets=[sock]).run()
+        else:
+            server.run()
+    except KeyboardInterrupt:  # pragma: no cover
+        pass
+    if not server.started and not config.should_reload:
+        raise SystemExit(3)
+
+
+def _uvicorn_server() -> type[uvicorn.Server]:
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port, reload=reload)
+    class _AnnouncingServer(uvicorn.Server):
+        """A uvicorn server that prints where it listens, once it does."""
+
+        async def startup(self, sockets: Any = None) -> None:
+            await super().startup(sockets=sockets)
+            if self.should_exit:
+                return
+            from .console import print_serving
+
+            for bound in self.servers:
+                for sock in bound.sockets:
+                    address = sock.getsockname()
+                    if isinstance(address, tuple):
+                        print_serving(self.config.host, address[1])
+                        return
+
+    _AnnouncingServer.__qualname__ = "AnnouncingServer"
+    _AnnouncingServer.__module__ = __name__
+    return _AnnouncingServer
+
+
+def announcing_server() -> type[uvicorn.Server]:
+    """The uvicorn server class :func:`run_reactor_host` uses, built on first use.
+
+    Lazy so importing `reactor` does not import uvicorn; kept as the module's
+    ``AnnouncingServer`` so a reloading server's process can unpickle it.
+    """
+    return globals().setdefault("AnnouncingServer", _uvicorn_server())
+
+
+def __getattr__(name: str) -> Any:
+    if name == "AnnouncingServer":
+        return announcing_server()
+    raise AttributeError(name)
+
+
+#: The environment variable :func:`serve_factory` hands a reloading server's
+#: process its factory and arguments through.
+FACTORY_ENVIRONMENT = "REACTOR_HOST_FACTORY"
+
+
+def app_from_environment() -> FastAPI:
+    """Build the application :func:`serve_factory` described in the environment.
+
+    What a reloading server imports (``reactor.host:app_from_environment``): a
+    process uvicorn starts afresh after a change has only an import string to go
+    on, so the factory and its arguments travel as JSON in
+    :data:`FACTORY_ENVIRONMENT`.
+    """
+    spec = json.loads(os.environ[FACTORY_ENVIRONMENT])
+    module_name, _, qualname = spec["factory"].partition(":")
+    target: Any = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        target = getattr(target, part)
+    return target(**spec["kwargs"])
+
+
+def serve_factory(
+    build_app: Callable[..., FastAPI],
+    kwargs: dict[str, Any] | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8799,
+    reload: bool = False,
+) -> None:
+    """Serve ``build_app(**kwargs)``; with ``reload``, rebuilt on every code change.
+
+    Without reload the application is built here and served. With it, the
+    factory has to be importable by name (a module-level function) and its
+    arguments JSON — the reloading process rebuilds it from those.
+    """
+    kwargs = dict(kwargs or {})
+    if not reload:
+        run_reactor_host(build_app(**kwargs), host=host, port=port)
+        return
+    qualname = getattr(build_app, "__qualname__", "")
+    if "<" in qualname:
+        raise ValueError(f"reload needs a module-level factory, not {qualname!r}")
+    os.environ[FACTORY_ENVIRONMENT] = json.dumps(
+        {"factory": f"{build_app.__module__}:{qualname}", "kwargs": kwargs}
+    )
+    run_reactor_host(
+        f"{__name__}:app_from_environment", host=host, port=port, reload=True, factory=True
+    )
 
 
 def host_argument_parser(description: str, *, default_port: int = 8799) -> argparse.ArgumentParser:
@@ -298,11 +428,17 @@ def serve(
     if "ui" in inspect.signature(build_app).parameters:
         call["ui"] = args.ui
 
-    app = build_app(**call)
-    run_reactor_host(app, host=args.host, port=args.port, reload=args.reload)
+    from .console import print_header
+
+    print_header(description.split(".")[0] if description else None)
+    if "announce" in inspect.signature(build_app).parameters:
+        call["announce"] = True
+    serve_factory(build_app, call, host=args.host, port=args.port, reload=args.reload)
 
 
-def create_base_app(*, with_ui: bool = True, ui: str | Path | None = None) -> FastAPI:
+def create_base_app(
+    *, with_ui: bool = True, ui: str | Path | None = None, announce: bool = False
+) -> FastAPI:
     """A Reactor server with no plugins of its own.
 
     Everything it runs was installed beside it. That is the whole application:
@@ -318,8 +454,18 @@ def create_base_app(*, with_ui: bool = True, ui: str | Path | None = None) -> Fa
     Point it at a built interface with ``--ui`` when you have one; without it,
     the API is the whole surface, which is what a headless deployment or a
     separate frontend wants.
+
+    With ``announce`` the extensions discovered are printed as a table, which is
+    what the console script asks for.
     """
-    app = create_reactor_host(PluginPlatform(), title="Datalayer Reactor", discover=True)
+    from .console import print_extensions
+
+    app = create_reactor_host(
+        PluginPlatform(),
+        title="Datalayer Reactor",
+        discover=True,
+        announce=print_extensions if announce else None,
+    )
     if with_ui and ui:
         mount_reactor_ui(app, ui)
     return app

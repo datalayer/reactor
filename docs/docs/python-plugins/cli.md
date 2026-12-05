@@ -156,7 +156,44 @@ a command line and the shortest way to start one should not have got longer:
 ```bash
 reactor                       # the same as `reactor serve`
 reactor serve --port 9000
+reactor serve --reload        # restart on code changes
 ```
+
+It says what it found and where it listens:
+
+```text
+⚛️  Reactor 1.5.1 · serving what is installed beside it
+🧩 Extensions (2)
+    Extension      Version  Plugins
+⭐  cms-pro  Pro   0.1.0    3
+🧱  cms-core Core  0.1.0    3
+  ▸ cms-pro  AI Writing Assistant started
+  ▸ cms  Markdown Tools started
+INFO:     Uvicorn running on http://127.0.0.1:8787 (Press CTRL+C to quit)
+🚀 Serving on http://127.0.0.1:8787
+```
+
+The address is printed once the socket is bound, so a port already taken shows
+uvicorn's error rather than a "Serving on". Colours are dropped when the output
+is not a terminal or `NO_COLOR` is set.
+
+A plugin's own startup line comes out tagged the same way when it goes through
+`reactor.console.plugin_echo` rather than `print`:
+
+```python
+from reactor.console import plugin_echo
+from reactor.hooks import hookimpl
+
+class MarkdownToolsPlugin:
+    @hookimpl
+    def on_reactor_start(self, tenant_id=None):
+        plugin_echo("cms", "Markdown Tools started")
+```
+
+`--reload` serves the application through an import string: the factory and its
+arguments travel to uvicorn's reloading process (`reactor.host.serve_factory`).
+`reactor.host.run_reactor_host` refuses `reload=True` with an application
+object, which uvicorn cannot rebuild.
 
 ## Hosting your own
 
