@@ -40,8 +40,13 @@ def run_reactor_cli(ctx: typer.Context) -> None:
     """Serve and inspect a Datalayer Reactor platform: `reactor`, with its own options and help."""
     from .cli import main
 
+    # The process's own arguments are given back, whatever `reactor` ends with.
+    original = sys.argv
     sys.argv = ["reactor", *ctx.args]
-    main()
+    try:
+        main()
+    finally:
+        sys.argv = original
 
 
 class ReactorDatalayerCliExtension:
@@ -54,6 +59,9 @@ class ReactorDatalayerCliExtension:
             context_settings={
                 "allow_extra_args": True,
                 "ignore_unknown_options": True,
+                # Everything after `reactor` is the reactor's, a nested
+                # command's `--` included: nothing is parsed here.
+                "allow_interspersed_args": False,
                 "help_option_names": [],
             },
         )(run_reactor_cli)
