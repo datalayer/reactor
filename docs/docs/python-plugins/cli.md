@@ -232,6 +232,17 @@ platform's own packages extend back — install `datalayer_core` or
 (`auth`, `secrets`, `sandboxes`, `agents`, …) are simply there, advertised
 under `datalayer.reactor.cli`.
 
+And the other way round: installed beside the Datalayer CLI, the reactor
+registers its own command there, under the `datalayer.cli` group, so
+`datalayer reactor …` is `reactor …` — the same commands, options and help,
+the installed extensions included. Nothing to configure: the reactor's
+distribution advertises it.
+
+```toml
+[project.entry-points."datalayer.cli"]
+reactor = "reactor.datalayer_cli:plugin"
+```
+
 ## Interactive sessions
 
 The same story for a prompt instead of a command line — an extensible REPL

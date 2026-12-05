@@ -58,6 +58,11 @@ dev = [
 # serves. See `reactor.cli`.
 reactor = "reactor.cli:main"
 
+# `datalayer reactor`: installed beside the Datalayer CLI, the reactor's
+# command registers itself there (see `reactor.datalayer_cli`).
+[project.entry-points."datalayer.cli"]
+reactor = "reactor.datalayer_cli:plugin"
+
 [tool.hatch.version]
 source = "nodejs"
 
