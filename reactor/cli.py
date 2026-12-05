@@ -532,13 +532,18 @@ def serve(
     reload: bool = typer.Option(False, help="Reload on code changes."),
 ) -> None:
     """Serve a platform that runs whatever is installed beside it."""
-    import uvicorn
-
-    from .host import create_base_app
+    from .console import print_header
+    from .host import create_base_app, serve_factory
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    application = create_base_app(with_ui=not no_ui, ui=ui)
-    uvicorn.run(application, host=host, port=port, reload=reload)
+    print_header("serving what is installed beside it")
+    serve_factory(
+        create_base_app,
+        {"with_ui": not no_ui, "ui": ui, "announce": True},
+        host=host,
+        port=port,
+        reload=reload,
+    )
 
 
 @extensions_app.command("list")
@@ -621,6 +626,14 @@ def commands_run(
         typer.echo(result)
 
 
+def serve_defaults() -> dict[str, Any]:
+    """The default of every `serve` option, as values."""
+    return {
+        name: getattr(parameter.default, "default", parameter.default)
+        for name, parameter in inspect.signature(serve).parameters.items()
+    }
+
+
 @app.callback(invoke_without_command=True)
 def main_callback(ctx: typer.Context) -> None:
     """Serve when invoked bare, so `reactor` still means "run the server".
@@ -630,7 +643,11 @@ def main_callback(ctx: typer.Context) -> None:
     subcommand this does nothing and the subcommand runs.
     """
     if ctx.invoked_subcommand is None:
-        ctx.invoke(serve)
+        # `serve`'s defaults, not its `typer.Option` objects: called as a plain
+        # function it would get those, and every one of them is truthy —
+        # `reload` included, which is how bare `reactor` used to exit at once
+        # with uvicorn's "import string" warning.
+        ctx.invoke(serve, **serve_defaults())
 
 
 # The reactor's own commands list alphabetically however the application is

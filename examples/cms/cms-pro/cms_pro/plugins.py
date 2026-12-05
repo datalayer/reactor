@@ -14,6 +14,7 @@ free tier knows one of them was paid for.
 from __future__ import annotations
 
 from reactor import PluginCompatibility, PluginManifest, define_contribution_point
+from reactor.console import plugin_echo
 from reactor.hooks import hookimpl
 
 # The same three ids the free tier and the browser use. Declared here rather
@@ -41,7 +42,7 @@ AI_ASSISTANT_MANIFEST = PluginManifest(
 class AiWritingAssistantPlugin:
     @hookimpl
     def on_reactor_start(self, tenant_id: str | None = None) -> None:
-        print("[cms-pro] AI Writing Assistant started")
+        plugin_echo("cms-pro", "AI Writing Assistant started")
 
     def provide_contributions(self, contributions) -> None:
         contributions.contribute(

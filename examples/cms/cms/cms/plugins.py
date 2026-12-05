@@ -15,6 +15,7 @@ detail.
 from __future__ import annotations
 
 from reactor import PluginCompatibility, PluginManifest, define_contribution_point
+from reactor.console import plugin_echo
 from reactor.hooks import hookimpl
 
 #: The three points this CMS opens. The ids are the contract, and they are the
@@ -45,7 +46,7 @@ class MarkdownToolsPlugin:
 
     @hookimpl
     def on_reactor_start(self, tenant_id: str | None = None) -> None:
-        print("[cms] Markdown Tools started")
+        plugin_echo("cms", "Markdown Tools started")
 
     def provide_contributions(self, contributions) -> None:
         for tool_id, label in (("heading", "Heading"), ("bold", "Bold"), ("link", "Link")):
