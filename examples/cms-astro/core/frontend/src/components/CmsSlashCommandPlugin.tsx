@@ -42,9 +42,9 @@ import {
 } from '@primer/octicons-react';
 import { useCallback, useMemo, useState, type JSX, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { INSERT_COLLAPSIBLE_COMMAND } from '@datalayer/jupyter-lexical/lib/plugins/CollapsiblePlugin/index.js';
-import { INSERT_EXCALIDRAW_COMMAND } from '@datalayer/jupyter-lexical/lib/plugins/ExcalidrawPlugin.js';
-import { INSERT_TABLE_WITH_DIALOG_COMMAND } from '@datalayer/jupyter-lexical/lib/plugins/TablePlugin.js';
+import { INSERT_COLLAPSIBLE_COMMAND } from '@datalayer/docs/lib/plugins/CollapsiblePlugin/index.js';
+import { INSERT_EXCALIDRAW_COMMAND } from '@datalayer/docs/lib/plugins/ExcalidrawPlugin.js';
+import { INSERT_TABLE_WITH_DIALOG_COMMAND } from '@datalayer/docs/lib/plugins/TablePlugin.js';
 
 class CmsSlashOption extends MenuOption {
   title: string;

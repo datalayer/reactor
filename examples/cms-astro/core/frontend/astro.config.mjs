@@ -16,7 +16,7 @@ const localRequire = createRequire(import.meta.url);
 // Node resolves this to the root workspace link in the monorepo and to the
 // frontend-local npm package in a standalone Reactor checkout.
 const jupyterLexicalPackage = localRequire.resolve(
-  '@datalayer/jupyter-lexical/package.json',
+  '@datalayer/docs/package.json',
 );
 const jupyterLexicalDirectory = dirname(jupyterLexicalPackage);
 const jupyterLexicalRequire = createRequire(jupyterLexicalPackage);
@@ -112,7 +112,7 @@ export default defineConfig({
         // Prefer the linked workspace package in the full monorepo. A plain
         // Reactor checkout falls back to the package installed from npm.
         {
-          find: '@datalayer/jupyter-lexical',
+          find: '@datalayer/docs',
           replacement: jupyterLexicalDirectory,
         },
         // Resolve every Lexical import from the selected Jupyter Lexical

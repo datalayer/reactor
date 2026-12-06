@@ -67,7 +67,7 @@ make cms-astro-package       # local Core, AI Agents, Pro, and x402 wheels
 ```
 
 In the full Datalayer monorepo, `cms-astro-install` reuses the root npm
-workspace links (including the local `@datalayer/jupyter-lexical` checkout) and
+workspace links (including the local `@datalayer/docs` checkout) and
 does not create a second dependency tree below the frontend. In a standalone
 Reactor checkout, the same target installs the published dependencies locally
 with npm. The Astro Vite configuration follows the same rule, keeping all

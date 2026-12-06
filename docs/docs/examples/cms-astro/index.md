@@ -12,7 +12,7 @@ combines four ideas in one installable example:
 - an Astro SSR website using live content collections;
 - a FastAPI API backed by SQLite;
 - a Primer React administration interface with a rich editor composed from
-  `@datalayer/jupyter-lexical`;
+  `@datalayer/docs`;
 - an authenticated, in-browser AI author on the published website;
 - Reactor extensions discovered from Python packages, including optional Pro
   and x402 packages.
