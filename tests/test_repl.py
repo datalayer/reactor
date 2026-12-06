@@ -34,9 +34,7 @@ def make_registry():
     async def leave(argv):
         raise ReplExit()
 
-    registry.register(
-        SlashCommandSpec(name="hello", aliases=("hi",), handler=hello)
-    )
+    registry.register(SlashCommandSpec(name="hello", aliases=("hi",), handler=hello))
     registry.register(SlashCommandSpec(name="suggest", handler=suggest))
     registry.register(SlashCommandSpec(name="exit", handler=leave))
     return registry, seen
@@ -106,3 +104,23 @@ def test_argument_choices_resolve_live():
     spec = CommandArgSpec(name="which", choices=choices)
     assert spec.resolve_choices() == ("alpha", "beta")
     assert calls  # resolved at ask time, not at declaration
+
+
+def test_a_description_with_markup_characters_is_completed_as_written():
+    """A description saying "<name>" or "&" is shown as written, not parsed:
+    typing "/" raised a mismatched-tag error from the completer."""
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.formatted_text import to_plain_text
+
+    from reactor.repl import build_completer
+
+    registry = SlashCommandRegistry()
+    registry.register(
+        SlashCommandSpec(
+            name="spinner", description="Show them, or use <name> & keep it"
+        )
+    )
+    completions = list(build_completer(registry).get_completions(Document("/"), None))
+    assert [to_plain_text(c.display_meta) for c in completions] == [
+        "Show them, or use <name> & keep it"
+    ]
