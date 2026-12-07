@@ -14,13 +14,13 @@ import { HorizontalRulePlugin } from '@lexical/react/LexicalHorizontalRulePlugin
 import { LinkPlugin } from '@lexical/react/LexicalLinkPlugin';
 import { ListPlugin } from '@lexical/react/LexicalListPlugin';
 import { RichTextPlugin } from '@lexical/react/LexicalRichTextPlugin';
-import { CodeBlockHighlightPlugin } from '@datalayer/jupyter-lexical/lib/plugins/CodeHighlightPlugin.js';
-import { CollapsiblePlugin } from '@datalayer/jupyter-lexical/lib/plugins/CollapsiblePlugin/index.js';
-import { EquationsPlugin } from '@datalayer/jupyter-lexical/lib/plugins/EquationsPlugin.js';
-import { ExcalidrawPlugin } from '@datalayer/jupyter-lexical/lib/plugins/ExcalidrawPlugin.js';
-import { ImagesPlugin } from '@datalayer/jupyter-lexical/lib/plugins/ImagesPlugin.js';
-import { TablePlugin } from '@datalayer/jupyter-lexical/lib/plugins/TablePlugin.js';
-import { YouTubePlugin } from '@datalayer/jupyter-lexical/lib/plugins/YouTubePlugin.js';
+import { CodeBlockHighlightPlugin } from '@datalayer/docs/lib/plugins/CodeHighlightPlugin.js';
+import { CollapsiblePlugin } from '@datalayer/docs/lib/plugins/CollapsiblePlugin/index.js';
+import { EquationsPlugin } from '@datalayer/docs/lib/plugins/EquationsPlugin.js';
+import { ExcalidrawPlugin } from '@datalayer/docs/lib/plugins/ExcalidrawPlugin.js';
+import { ImagesPlugin } from '@datalayer/docs/lib/plugins/ImagesPlugin.js';
+import { TablePlugin } from '@datalayer/docs/lib/plugins/TablePlugin.js';
+import { YouTubePlugin } from '@datalayer/docs/lib/plugins/YouTubePlugin.js';
 
 import { cmsEditorNodes, cmsEditorTheme, cmsInitialEditorState } from './cmsLexical';
 

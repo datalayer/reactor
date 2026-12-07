@@ -105,9 +105,9 @@ def build_completer(registry: SlashCommandRegistry) -> Any:
                 yield Completion(
                     text=choice,
                     start_position=-len(typed[index]),
-                    display=HTML(f"<ansicyan>{choice}</ansicyan>"),
-                    display_meta=HTML(
-                        f"<ansibrightblack>{argument.name}</ansibrightblack>"
+                    display=HTML("<ansicyan>{}</ansicyan>").format(choice),
+                    display_meta=HTML("<ansibrightblack>{}</ansibrightblack>").format(
+                        argument.name
                     ),
                 )
 
@@ -129,9 +129,10 @@ def build_completer(registry: SlashCommandRegistry) -> Any:
                 yield Completion(
                     text=f"/{spec.name}",
                     start_position=-len(text),
-                    display=HTML(f"<ansicyan>/{spec.name}</ansicyan>"),
-                    display_meta=HTML(
-                        f"<ansibrightblack>{description}</ansibrightblack>"
+                    display=HTML("<ansicyan>/{}</ansicyan>").format(spec.name),
+                    # Escaped: a description may say "<name>" or "&".
+                    display_meta=HTML("<ansibrightblack>{}</ansibrightblack>").format(
+                        description
                     ),
                 )
 

@@ -274,13 +274,19 @@ type PluginRowViewProps = {
  */
 type HoverControl = {
   openName: string | null;
-  /** Open this row now, cancelling any pending close. */
-  show: (name: string) => void;
+  /**
+   * Open this row, cancelling any pending close: at once (keyboard focus), or
+   * once the pointer has rested on it for `delay` ms.
+   */
+  show: (name: string, delay?: number) => void;
   /** Close after a beat, so the pointer can cross into the overlay. */
   hide: () => void;
 };
 
 const PluginHoverContext = createContext<HoverControl | null>(null);
+
+/** How long the pointer rests on a row before its details open. */
+export const PLUGIN_HOVER_DELAY_MS = 500;
 
 /** The one control, created by whoever renders the list. */
 function usePluginHoverControl(): HoverControl {
@@ -292,8 +298,17 @@ function usePluginHoverControl(): HoverControl {
   return useMemo(
     () => ({
       openName,
-      show: (name: string) => {
+      show: (name: string, delay = 0) => {
         clearTimeout(timer.current);
+        if (delay > 0 && openName !== name) {
+          // A pointer passing over the rows — a fast scroll, a long reach
+          // for another control — opens nothing: the open one closes, and
+          // this one opens only if the pointer rests here (the user,
+          // 7 December 2026).
+          setOpenName(null);
+          timer.current = setTimeout(() => setOpenName(name), delay);
+          return;
+        }
         setOpenName(name);
       },
       hide: () => {
@@ -391,6 +406,7 @@ function PluginRowView({ row, size, onToggle }: PluginRowViewProps): JSX.Element
   const control = useHoverControl();
   const open = control.openName === row.name;
   const show = () => control.show(row.name);
+  const rest = () => control.show(row.name, PLUGIN_HOVER_DELAY_MS);
   const hide = () => control.hide();
 
   return (
@@ -411,7 +427,7 @@ function PluginRowView({ row, size, onToggle }: PluginRowViewProps): JSX.Element
       renderAnchor={(anchorProps) => (
         <Box
           {...(anchorProps as Record<string, unknown>)}
-          onMouseEnter={show}
+          onMouseEnter={rest}
           onMouseLeave={hide}
           onFocus={show}
           onBlur={hide}

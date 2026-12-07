@@ -4,7 +4,7 @@
  * BSD 3-Clause License
  */
 
-import '@datalayer/jupyter-lexical/style/lexical/index.css';
+import '@datalayer/docs/style/lexical/index.css';
 import 'katex/dist/katex.min.css';
 
 export type PublishedContentProps = {

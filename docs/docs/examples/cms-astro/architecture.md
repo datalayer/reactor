@@ -116,7 +116,7 @@ Astro layouts without changing Core.
 
 ## Rich editor composition
 
-The CMS depends directly on `@datalayer/jupyter-lexical` but owns its editor
+The CMS depends directly on `@datalayer/docs` but owns its editor
 composition. It imports the shared toolbar and plugins for component insertion,
 tables and cell resizing, table actions, code actions, comments, draggable
 blocks, links, floating formatting, and a table of contents. Runtime/kernel and

@@ -56,7 +56,7 @@ the preview.
 ## Lexical authoring
 
 The Content view recreates a CMS-specific editor from the building blocks in
-`@datalayer/jupyter-lexical`. It follows the Jupyter Lexical example's rich
+`@datalayer/docs`. It follows the Jupyter Lexical example's rich
 toolbar pattern and imports plugins for component insertion, tables and cell
 resizing, table actions, code actions, comments, draggable blocks, links,
 floating text formatting, and a table of contents.

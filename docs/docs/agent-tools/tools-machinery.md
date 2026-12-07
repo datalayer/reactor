@@ -15,7 +15,7 @@ tool that *streams* pushes its events.
 
 It was the core of `@datalayer/jupyter-react/tools`, moved here on 6 November
 2026. jupyter-react re-exports it and keeps the notebook's own definitions,
-operations and schemas; jupyter-lexical and the agent-runtimes adapters import
+operations and schemas; @datalayer/docs and the agent-runtimes adapters import
 it from here. The plugins' command bundles — the `AgentTools` contribution
 point on the [previous page](/agent-tools/) — stay in the reactor's core: a
 bundle says which of a plugin's *commands* a model may call; this machinery is

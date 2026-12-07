@@ -91,7 +91,7 @@ await excalidrawTools.operations.excalidrawReadScene.execute(
 );
 ```
 
-`@datalayer/jupyter-lexical` is such a host: its drawings are
+`@datalayer/docs` is such a host: its drawings are
 `ExcalidrawNode`s in a Lexical document, its host maps a drawing's id to the
 node's key, and the node, the editor extension and the components stay in
 Lexical as the editor-side binding over these operations.

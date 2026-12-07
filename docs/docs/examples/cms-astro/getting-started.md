@@ -35,7 +35,7 @@ the CMS, while `make cms-astro-x402` builds, installs, and runs it.
 
 The install target supports both repository layouts. In the full Datalayer
 monorepo it reuses the root npm workspace links, so the CMS consumes the local
-`@datalayer/jupyter-lexical` package and its matching Lexical dependencies. In
+`@datalayer/docs` package and its matching Lexical dependencies. In
 a standalone Reactor checkout it installs the published frontend dependencies
 locally. The Astro configuration selects the corresponding dependency graph so
 the editor never mixes incompatible Lexical runtimes.
