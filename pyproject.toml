@@ -39,6 +39,9 @@ agui = [
 ]
 dev = [
   "pytest>=8.3.0",
+  # The REPL's completer is tested (tests/test_repl.py), so the tests carry
+  # the `repl` extra's one dependency.
+  "prompt_toolkit>=3.0.0",
   # `reactor commands` is async under the hood, and its tests await the
   # platform directly.
   "pytest-asyncio>=0.24.0",
