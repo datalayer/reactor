@@ -77,7 +77,7 @@ try:
 
     __version__ = _distribution_version("reactor_mcp_server")
 except Exception:  # pragma: no cover - not installed as a distribution
-    __version__ = "1.5.1"
+    __version__ = "1.5.2"
 
 __all__ = [
     "ADMISSIONS",
