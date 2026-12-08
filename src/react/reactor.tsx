@@ -4,8 +4,10 @@
  * BSD 3-Clause License
  */
 
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { create } from 'zustand';
+import React, {
+  createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore,
+} from 'react';
+import { create, useStore } from 'zustand';
 import { ReactorPlatform } from '../core/reactor';
 import type { PluginManifest } from '../core/plugin';
 import type { ExtensionManifest } from '../core/extension';
@@ -30,22 +32,25 @@ export type ReactorReactOutput = {
 };
 
 /**
- * Global reactor store.
- *
- * The React bridge deliberately avoids React Context: the reactor platform is
- * held in this module-level zustand store so that any component — including
- * portaled content that renders outside any subtree (overlays, dialogs,
- * tooltips) — can read the platform without a surrounding provider.
+ * The reactor platform and backend availability for an application.
  */
 export type ReactorStoreState = {
   reactor: ReactorPlatform | null;
   isBackendPluginAvailable: (pluginName: string) => boolean;
 };
 
-export const useReactorStore = create<ReactorStoreState>(() => ({
+const createReactorStore = () => create<ReactorStoreState>(() => ({
   reactor: null,
   isBackendPluginAvailable: () => false,
 }));
+export const useReactorStore = createReactorStore();
+const ReactorScopeContext = createContext(useReactorStore);
+
+/** Give a nested application its own platform and backend availability. */
+export function ReactorScope({ children }: { children: React.ReactNode }) {
+  const [store] = useState(createReactorStore);
+  return <ReactorScopeContext.Provider value={store}>{children}</ReactorScopeContext.Provider>;
+}
 
 const unavailableBackendPlugin = () => false;
 
@@ -66,18 +71,22 @@ export type UseReactorOptions = {
   isBackendPluginAvailable?: (pluginName: string) => boolean;
 };
 
+/** Register or update the platform for the nearest React scope. */
+export function useRegisterReactor(): typeof registerReactor {
+  const store = useContext(ReactorScopeContext);
+  return useCallback((reactor, isBackendPluginAvailable = unavailableBackendPlugin) => {
+    store.setState({ reactor, isBackendPluginAvailable });
+  }, [store]);
+}
+
 /**
- * Publishes the reactor platform to the module-level zustand store and manages
- * its lifecycle. This replaces the former `<ReactorProvider>` component: there
- * is no React Context and no wrapper element — call this hook once (typically in
- * your root component) and render your tree directly.
- *
- * Because the platform lives in a global store, any component (including
- * portaled overlays that render outside the React subtree) can reach it via
- * `useReactorPlatform()` / `ReactorSlot` without an ancestor provider.
+ * Publishes the platform to the nearest ReactorScope or the default store and
+ * manages its lifecycle.
  */
 export function useReactor(reactor: ReactorPlatform, options: UseReactorOptions = {}): ReactorPlatform {
   const { autoStart = true, availableBackendPlugins, isBackendPluginAvailable } = options;
+  const store = useContext(ReactorScopeContext);
+  const register = useRegisterReactor();
 
   const backendAvailability = useMemo(() => {
     if (isBackendPluginAvailable) {
@@ -90,20 +99,20 @@ export function useReactor(reactor: ReactorPlatform, options: UseReactorOptions 
   // Register synchronously on first render so portaled content (which renders
   // outside this subtree) observes a populated reactor immediately.
   useState(() => {
-    registerReactor(reactor, backendAvailability);
+    register(reactor, backendAvailability);
     return null;
   });
 
   // Keep the store in sync when the reactor or backend availability changes.
   useEffect(() => {
-    registerReactor(reactor, backendAvailability);
+    register(reactor, backendAvailability);
     return () => {
-      const current = useReactorStore.getState();
+      const current = store.getState();
       if (current.reactor === reactor) {
-        registerReactor(null, unavailableBackendPlugin);
+        register(null, unavailableBackendPlugin);
       }
     };
-  }, [reactor, backendAvailability]);
+  }, [reactor, backendAvailability, register, store]);
 
   // Platform lifecycle.
   useEffect(() => {
@@ -128,19 +137,18 @@ export function useReactor(reactor: ReactorPlatform, options: UseReactorOptions 
  * {@link useReactorPlatform}, whose throw is a useful error: a slot rendered in
  * a reactor-less tree is nearly always a mistake, and silence would hide it.
  *
- * The store is global rather than a React context, so a component using this
- * re-renders when a platform is registered later — it does not have to be a
- * descendant of whatever registered it.
+ * The hook re-renders when a platform is registered in the current scope.
  */
 /** Subscribing to nothing, for a slot read with no platform behind it. */
 const NO_SUBSCRIPTION = () => () => {};
 
 export function useOptionalReactorPlatform(): ReactorPlatform | null {
-  return useReactorStore((state) => state.reactor);
+  const store = useContext(ReactorScopeContext);
+  return useStore(store, (state) => state.reactor);
 }
 
 export function useReactorPlatform(): ReactorPlatform {
-  const reactorStore = useReactorStore((state) => state.reactor);
+  const reactorStore = useOptionalReactorPlatform();
   if (!reactorStore) {
     throw new Error(
       'useReactorPlatform: no reactor store registered. Call useReactor(reactor) (or registerReactor) before using reactor hooks.',
@@ -177,7 +185,8 @@ export function useSignalValue<T>(signal: Signal<T> | ReadonlySignal<T>): T {
 }
 
 function useBackendPluginAvailability(): (pluginName: string) => boolean {
-  return useReactorStore((state) => state.isBackendPluginAvailable);
+  const store = useContext(ReactorScopeContext);
+  return useStore(store, (state) => state.isBackendPluginAvailable);
 }
 
 /**
@@ -356,7 +365,7 @@ export function useBackendPluginStream(
   // `http://host//plugins/state` — which works, and then differs from the
   // un-slashed form in every log, cache key and comparison downstream.
   const backend = backendUrl?.replace(/\/+$/, '');
-  const reactor = useReactorStore((state) => state.reactor);
+  const reactor = useOptionalReactorPlatform();
   // Read through a ref so that a caller passing an inline `onState` does not
   // tear the connection down on every render.
   const onStateRef = useRef(onState);
