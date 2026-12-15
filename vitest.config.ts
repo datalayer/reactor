@@ -41,6 +41,10 @@ export default defineConfig({
         replacement: fileURLToPath(new URL('./src/tools/index.ts', import.meta.url)),
       },
       {
+        find: /^@datalayer\/reactor\/embed$/,
+        replacement: fileURLToPath(new URL('./src/embed/index.ts', import.meta.url)),
+      },
+      {
         find: /^@datalayer\/reactor\/react$/,
         replacement: fileURLToPath(new URL('./src/react/index.ts', import.meta.url)),
       },
@@ -61,7 +65,10 @@ export default defineConfig({
       // The extension template's browser half, read before it is generated.
       'examples/extension-template/*.test.ts',
     ],
-    environmentMatchGlobs: [['src/react/**', 'jsdom']],
+    environmentMatchGlobs: [
+      ['src/react/**', 'jsdom'],
+      ['src/embed/**', 'jsdom'],
+    ],
     setupFiles: ['./tests/vitest.setup.ts'],
     fileParallelism: false,
     pool: 'forks',
