@@ -151,6 +151,9 @@ jobs:
         if: steps.plan.outputs.python != ''
         run: |
           set -euo pipefail
+          # The page a bare `reactor` serves travels in the wheel.
+          npm install --prefix apps/base --no-audit --no-fund
+          npm run build --prefix apps/base
           mkdir -p dist-py
           for pkg in ${{ steps.plan.outputs.python }}; do
             python -m build --sdist --wheel --outdir dist-py "$pkg"

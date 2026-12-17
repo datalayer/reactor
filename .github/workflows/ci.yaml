@@ -43,6 +43,12 @@ jobs:
       - name: Test
         run: npm run test:ts
 
+      - name: Build the page a bare reactor serves
+        run: |
+          npm install --prefix apps/base --no-audit --no-fund
+          npm run typecheck --prefix apps/base
+          npm run build --prefix apps/base
+
   python:
     name: Python Test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest

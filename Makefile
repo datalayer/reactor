@@ -9,7 +9,7 @@ NPM ?= npm
 UVICORN ?= uvicorn
 PIP ?= $(PYTHON) -m pip
 
-.PHONY: all cms cms-build cms-pro cms-astro cms-astro-launch cms-astro-seed cms-astro-install cms-astro-build cms-astro-ai cms-astro-ai-build cms-astro-pro cms-astro-x402 cms-astro-x402-build cms-astro-package music-app music-install build-lib publish-pypi publish-npm help install install-js install-py install-py-dev build build-js build-py typecheck package package-js package-py frontend frontend-backend music decks deck example-frontend example-frontend-backend example-music clean
+.PHONY: all base-app cms cms-build cms-pro cms-astro cms-astro-launch cms-astro-seed cms-astro-install cms-astro-build cms-astro-ai cms-astro-ai-build cms-astro-pro cms-astro-x402 cms-astro-x402-build cms-astro-package music-app music-install build-lib publish-pypi publish-npm help install install-js install-py install-py-dev build build-js build-py typecheck package package-js package-py frontend frontend-backend music decks deck example-frontend example-frontend-backend example-music clean
 
 help:
 	@echo "Common Reactor operations"
@@ -22,6 +22,7 @@ help:
 	@echo "  make package         Pack the reactor, its plugins, and the Python package"
 	@echo ""
 	@echo "  reactor              A server that runs whatever is installed beside it"
+	@echo "  make base-app        Build the page that server shows at /"
 	@echo ""
 	@echo "  make cms               Build, install and launch the CMS example"
 	@echo "  make cms-pro           Add the CMS paid tier, while the CMS is running"
@@ -47,7 +48,7 @@ help:
 	@echo ""
 	@echo "  make clean           Remove build artifacts"
 
-all: build install music-app cms-build ## build and install everything
+all: build install base-app music-app cms-build ## build and install everything
 	@echo
 	@echo "Everything is built and installed. To run something:"
 	@echo "  reactor                 a server that runs whatever is installed"
@@ -70,6 +71,10 @@ install-py:
 install-py-dev:
 	$(PYTHON) -m pip install -e .[dev]
 	$(PYTHON) -m pip install build
+
+base-app: ## the page a bare `reactor` serves, built into the Python package
+	@test -d apps/base/node_modules || $(NPM) install --prefix apps/base --no-audit --no-fund
+	$(NPM) run build --prefix apps/base
 
 build: build-js
 

@@ -682,7 +682,7 @@ export function PluginsManagerView({
  * arrives through. Switch it off and the sidebar goes — which is why it
  * protects itself unless a host says otherwise.
  */
-export const PluginsManagerPlugin = definePlugin({
+export const PluginsManagerPlugin = definePlugin<PluginsManagerConfig>({
   name: MANAGER_PLUGIN_NAME,
   version: '1.0.0',
   displayName: 'Plugins',
