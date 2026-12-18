@@ -34,6 +34,24 @@ export interface ToolConfig<TParams = unknown> {
 }
 
 /**
+ * What a tool says of its own effects, in WebMCP's words (`ToolAnnotations`
+ * of https://webmachinelearning.github.io/webmcp/): hints a caller reads
+ * before it calls, never a protection of the handler.
+ */
+export type ToolAnnotations = {
+  /** It reads and changes nothing. */
+  readOnlyHint?: boolean;
+  /** What it answers holds content the page's author did not write (a person's, another site's). */
+  untrustedContentHint?: boolean;
+  /**
+   * What it does is significant or cannot be undone: a deletion, a
+   * publication, a payment. A host that exposes tools by default leaves it
+   * out unless the tool says `webmcp: true` itself.
+   */
+  consequentialHint?: boolean;
+};
+
+/**
  * The JSON Schema a tool's parameters are described with. A type literal,
  * not an interface: a host that takes any JSON Schema (`Record<string,
  * unknown>`) takes it as it is.
@@ -62,6 +80,16 @@ export interface ToolDefinition<TParams = unknown> {
   config?: ToolConfig<TParams>;
   /** Categorization tags */
   tags?: string[];
+  /** What it says of its own effects: read-only, untrusted content, consequential. */
+  annotations?: ToolAnnotations;
+  /**
+   * Whether a browser's agent may call it too, through WebMCP, while the
+   * page is open: `true` offers it, `false` never does, and left out it
+   * follows its host's default (the platform's `webmcp` option). A tool
+   * whose `config.requiresConfirmation` is set is never offered: a browser's
+   * agent has nobody to ask.
+   */
+  webmcp?: boolean;
   /**
    * The tool streams: its call returns at once, *subscribed*, and the host
    * keeps pushing events until the subscription ends — an arena saying

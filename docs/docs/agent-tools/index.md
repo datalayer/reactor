@@ -160,6 +160,62 @@ GET /plugins/agent-tools
 
 `PluginPlatform.collect_agent_tools()` is the same list in-process.
 
+## Offered to a browser's agent — WebMCP
+
+A tool that runs in the page has a second possible caller: the agent of the
+browser the page is open in, through
+[WebMCP](https://webmachinelearning.github.io/webmcp/), while the page is
+open. The platform has one option for it, off by default:
+
+```ts
+const reactor = buildReactorFromPlugins(plugins, { webmcp: true });
+
+reactor.webmcp; // true
+```
+
+`webmcp: true` is the default for the page's tools that say nothing
+themselves. A host that runs tools in the page reads `reactor.webmcp` and
+registers them with the browser; the agent-runtimes chat does, for the
+frontend tools it is given (the commands of a bundle among them), with the
+handler its own agent calls. The reactor itself registers nothing, and a browser without
+WebMCP ignores the option.
+
+A tool says for itself what the default cannot know:
+
+```ts
+defineAgentTools({
+  id: 'decks',
+  name: 'Decks',
+  commands: [
+    {
+      name: 'decks_get_deck',
+      command: 'decks.get',
+      description: 'Read a deck by id.',
+      annotations: { readOnlyHint: true },
+    },
+    {
+      name: 'decks_delete_deck',
+      command: 'decks.delete',
+      description: 'Delete a deck by id.',
+      annotations: { consequentialHint: true },
+    },
+    { name: 'decks_present', command: 'decks.present', description: 'Present the open deck.', webmcp: false },
+  ],
+});
+```
+
+| Member | On | Meaning |
+| --- | --- | --- |
+| `webmcp` | `BuildOptions`, read as `reactor.webmcp` | the default for the tools that say nothing; `false` unless set |
+| `webmcp` | an `AgentCommandTool`, a `ToolDefinition` | `true` offers the tool whatever the default, `false` never does |
+| `annotations` | an `AgentCommandTool`, a `ToolDefinition` | `readOnlyHint`, `untrustedContentHint`, `consequentialHint`: WebMCP's hints, passed to the browser |
+
+Two kinds of tool are not offered by the default. A **consequential** one
+(`annotations.consequentialHint`) is offered only when it says `webmcp: true`
+itself. One **a person must confirm** (`config.requiresConfirmation` on a
+`ToolDefinition`) is never offered, whatever it says: a browser's agent has
+nobody on the page to ask.
+
 ## Data as commands
 
 A plugin's reading and writing belong in the bundle too, as commands that

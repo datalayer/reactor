@@ -42,7 +42,13 @@ reactor
 `reactor` serves a platform with **no plugins of its own**. Everything it runs
 was installed beside it: it scans the entry-point group, registers what it
 finds, and serves the management API and every discovered extension's frontend.
-Point it at a built interface with `--ui DIR` when you have one.
+
+Open <http://127.0.0.1:8787> and you get the list `reactor plugins list` prints:
+every plugin under the extension that delivered it, whether it is switched on and
+whether it is active. The [plugins manager](https://github.com/datalayer/reactor/tree/main/plugins/manager)
+sits beside it with a switch for each, and the page follows every change, wherever
+it was made. `--ui DIR` serves a built interface of your own instead, and `--no-ui`
+the API alone.
 
 It is worth having as a product rather than as a snippet in every example,
 because it is the smallest thing that demonstrates the claim — a host with
@@ -52,8 +58,8 @@ has a platform, the API, and a scan:
 ```python
 def create_base_app(*, with_ui=True, ui=None):
     app = create_reactor_host(PluginPlatform(), title="Datalayer Reactor", discover=True)
-    if with_ui and ui:
-        mount_reactor_ui(app, ui)
+    if with_ui:
+        mount_reactor_ui(app, ui or find_ui(__file__, "reactor"))
     return app
 ```
 

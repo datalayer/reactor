@@ -31,6 +31,7 @@
  */
 
 import type { ReactorPlatform } from './reactor';
+import type { ToolAnnotations } from '../tools/schema';
 import { defineContributionPoint, type Contribution } from './contributions';
 
 /** One command of a plugin, as a tool an agent may call. */
@@ -43,6 +44,14 @@ export type AgentCommandTool = {
   description: string;
   /** JSON Schema of the command's argument, passed whole. None for a command that takes none. */
   parameters?: Record<string, unknown>;
+  /** What it says of its own effects (see `ToolAnnotations` of `@datalayer/reactor/tools`). */
+  annotations?: ToolAnnotations;
+  /**
+   * Whether a browser's agent may call it too, through WebMCP: `true`
+   * offers it, `false` never does, and left out it follows the platform's
+   * `webmcp` option.
+   */
+  webmcp?: boolean;
 };
 
 /** What one plugin offers an agent. */

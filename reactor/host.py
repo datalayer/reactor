@@ -451,9 +451,11 @@ def create_base_app(
     smallest thing that demonstrates the claim. A host with plugins compiled
     into it can always be accused of knowing about them.
 
-    Point it at a built interface with ``--ui`` when you have one; without it,
-    the API is the whole surface, which is what a headless deployment or a
-    separate frontend wants.
+    At ``/`` it serves the page this package ships (``apps/base``): the plugins
+    installed, and a switch for each. ``ui`` serves another built interface in
+    its place, and ``with_ui=False`` the API alone, which is what a headless
+    deployment or a separate frontend wants. A source checkout where the page
+    was never built serves the API alone too, and logs how to build it.
 
     With ``announce`` the extensions discovered are printed as a table, which is
     what the console script asks for.
@@ -466,8 +468,14 @@ def create_base_app(
         discover=True,
         announce=print_extensions if announce else None,
     )
-    if with_ui and ui:
-        mount_reactor_ui(app, ui)
+    if with_ui:
+        page = ui or find_ui(__file__, "reactor")
+        if page:
+            mount_reactor_ui(app, page)
+        else:
+            logger.warning(
+                "The plugins page is not built: / answers 404. In a checkout, run `make base-app`."
+            )
     return app
 
 

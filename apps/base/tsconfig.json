@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["@rsbuild/core/types"],
+    "paths": {
+      "@datalayer/reactor": ["../../lib/index.d.ts"],
+      "@datalayer/reactor/react": ["../../lib/react/index.d.ts"],
+      "@datalayer/reactor-commands": ["../../plugins/commands/lib/index.d.ts"],
+      "@datalayer/reactor-manager": ["../../plugins/manager/lib/index.d.ts"]
+    }
+  },
+  "include": ["src"]
+}

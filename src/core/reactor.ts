@@ -160,6 +160,17 @@ function mergeLoaded(
 
 export type BuildOptions = {
   strictPeerDependencies?: boolean;
+  /**
+   * Offer the page's tools to a browser's agent through WebMCP, by default.
+   *
+   * A host that runs tools in the page (a chat's frontend tools, the
+   * plugins' command bundles) reads it as `reactor.webmcp` and registers
+   * with the browser the tools that did not say otherwise: one that sets
+   * its own `webmcp` decides for itself, one that needs a person's
+   * approval is never offered, and a consequential one only when it says
+   * `webmcp: true`. False by default; a browser without WebMCP ignores it.
+   */
+  webmcp?: boolean;
 };
 
 /** What one fired event changed, in the order it happened. */
@@ -261,6 +272,8 @@ export type ReactorPlatform = ReactorPlatformView & {
   /** An extension's presentation and the plugins it delivered. */
   getExtensionManifest: (name: string) => ExtensionManifest | undefined;
   getConfig: <C = unknown>(name: string) => C | undefined;
+  /** Whether the platform was built with `webmcp: true` (see {@link BuildOptions.webmcp}). */
+  readonly webmcp: boolean;
   /** Every point that holds something, and what each holds. */
   describeContributions: () => { point: string; contributions: Contribution<unknown>[] }[];
   /**
@@ -1304,6 +1317,7 @@ export function buildReactorFromPlugins(
     getConfig<C = unknown>(name: string): C | undefined {
       return state.get(name)?.config as C | undefined;
     },
+    webmcp: options.webmcp === true,
     describeContributions() {
       return contributions.describe();
     },

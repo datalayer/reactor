@@ -524,10 +524,10 @@ def serve(
     host: str = typer.Option("127.0.0.1", help="Interface to bind."),
     port: int = typer.Option(8787, help="Port to bind."),
     ui: Optional[str] = typer.Option(
-        None, metavar="DIR", help="Serve a built single-page interface from this directory."
+        None, metavar="DIR", help="Serve this built single-page interface instead of the plugins page."
     ),
     no_ui: bool = typer.Option(
-        False, "--no-ui", help="Serve the API only, without the built interface."
+        False, "--no-ui", help="Serve the API only, without a page."
     ),
     reload: bool = typer.Option(False, help="Reload on code changes."),
 ) -> None:

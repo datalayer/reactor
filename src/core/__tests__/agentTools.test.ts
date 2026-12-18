@@ -62,3 +62,36 @@ describe('AgentTools', () => {
     expect(agentToolBundle(reactor, 'nobody')).toBeUndefined();
   });
 });
+
+describe('webmcp', () => {
+  it('is off unless the platform is built with it', () => {
+    expect(buildReactorFromPlugins([]).webmcp).toBe(false);
+    expect(buildReactorFromPlugins([], { webmcp: false }).webmcp).toBe(false);
+    expect(buildReactorFromPlugins([], { webmcp: true }).webmcp).toBe(true);
+  });
+
+  it('is said by a command of a bundle for itself, with its annotations', () => {
+    const bundle = defineAgentTools({
+      id: 'x',
+      name: 'x',
+      commands: [
+        {
+          name: 'read',
+          command: 'x.read',
+          description: 'Read it.',
+          annotations: { readOnlyHint: true },
+          webmcp: true,
+        },
+        {
+          name: 'remove',
+          command: 'x.remove',
+          description: 'Remove it.',
+          annotations: { consequentialHint: true },
+        },
+      ],
+    });
+    expect(bundle.commands[0].webmcp).toBe(true);
+    expect(bundle.commands[0].annotations).toEqual({ readOnlyHint: true });
+    expect(bundle.commands[1].webmcp).toBeUndefined();
+  });
+});
