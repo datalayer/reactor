@@ -37,7 +37,6 @@ reactor itself. In practice that means:
 | [`manager`](./manager) — `@datalayer/reactor-manager` | Lists every plugin in the platform and switches each one on and off while the application runs |
 | [`commands`](./commands) — `@datalayer/reactor-commands` | A Ctrl-K palette over every command plugins have registered, and runs the one chosen |
 | [`excalidraw`](./excalidraw) — `@datalayer/reactor-excalidraw` | Excalidraw drawings as agent tools: insert, read, add, change, connect and delete shapes, and draw from Mermaid, over any host that keeps drawings |
-| [`spaces`](./spaces) — `@datalayer/reactor-spaces` | The reader's Datalayer spaces as a tree or a list, and an artifact of a space opened in the plugin that opens its type (the `ArtifactOpeners` contract of `@datalayer/reactor`). The one plugin here bound to a backend: the Datalayer platform, through `@datalayer/core` |
 | [`mermaid`](./mermaid) — `@datalayer/reactor-mermaid` | Mermaid diagrams as agent tools: write a diagram's source, read it back, check it with Mermaid's parser, render it to SVG, list the diagram types |
 
 ## How the two fit together
