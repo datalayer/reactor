@@ -37,6 +37,13 @@ repl = [
 agui = [
   "ag-ui-protocol>=0.1.10"
 ]
+# `reactor.sandbox.LocalCodeSandbox`: the code sandbox a host gives its agent,
+# a Jupyter kernel on this machine (the `jupyter-server` variant of
+# code-sandboxes, which brings the server and the kernel client).
+sandbox = [
+  "code_sandboxes>=1.13.0",
+  "ipykernel>=6"
+]
 dev = [
   "pytest>=8.3.0",
   # The REPL's completer is tested (tests/test_repl.py), so the tests carry
