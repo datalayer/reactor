@@ -110,6 +110,13 @@ def test_the_page_is_read_again_on_every_load_its_assets_kept(tmp_path: Path) ->
     assert "cache-control" not in client.get("/static/app.js").headers
 
 
+def test_a_page_removed_by_a_rebuild_is_a_404_not_an_error(tmp_path: Path) -> None:
+    client = host(tmp_path)
+    (tmp_path / "ui" / "index.html").unlink()
+    for path in ("/", "/index.html", "/graph"):
+        assert client.get(path).status_code == 404
+
+
 def test_a_host_without_a_ui_is_still_a_host(tmp_path: Path) -> None:
     """A backend-for-frontend has no browser, and should not have to pretend."""
     app = create_reactor_host(PluginPlatform())
