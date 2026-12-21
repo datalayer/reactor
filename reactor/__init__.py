@@ -49,6 +49,7 @@ from .host import (
     find_ui,
     include_plugin_routes,
     mount_reactor_ui,
+    ui_index_response,
     run_reactor_host,
     serve,
 )
@@ -80,6 +81,7 @@ __all__ = [
     "create_reactor_host",
     "include_plugin_routes",
     "mount_reactor_ui",
+    "ui_index_response",
     "run_reactor_host",
     "find_ui",
     "serve",

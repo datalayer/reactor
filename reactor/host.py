@@ -152,6 +152,23 @@ def include_plugin_routes(
     return mounted
 
 
+#: How a UI's ``index.html`` is served: the browser asks again on every load.
+#: The scripts and styles it names change their file names with each build,
+#: so they may be kept; the page that names them may not, or a reload after a
+#: rebuild shows the build before it until the reader forces a refresh.
+INDEX_CACHE_CONTROL = "no-cache"
+
+
+def ui_index_response(index: Path | str) -> FileResponse:
+    """A UI's ``index.html``, answered so a reload always reads the current build.
+
+    For every route that answers with the page: the catch-all of
+    :func:`mount_reactor_ui`, and a host's own routes that open the
+    interface at an address of theirs (a deck, a notebook).
+    """
+    return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
+
+
 def mount_reactor_ui(app: FastAPI, ui: Path | str | None = None) -> bool:
     """Serve a built single-page UI from this application, at ``/``.
 
@@ -188,7 +205,9 @@ def mount_reactor_ui(app: FastAPI, ui: Path | str | None = None) -> bool:
         # Resolve and require the result to still be inside, so `..` and
         # absolute paths go nowhere. The same check an extension's assets get.
         candidate = (directory / ui_path).resolve() if ui_path else index
-        if candidate.is_file() and (candidate == index or directory in candidate.parents):
+        if candidate == index:
+            return ui_index_response(index)
+        if candidate.is_file() and directory in candidate.parents:
             return FileResponse(candidate)
         if ui_path.split("/")[0] in reserved:
             # The API owns this prefix. Answering with the application here is
@@ -198,7 +217,7 @@ def mount_reactor_ui(app: FastAPI, ui: Path | str | None = None) -> bool:
         # application, which is the only answer that keeps a refresh working.
         if not index.is_file():
             raise HTTPException(status_code=404, detail="Not found")
-        return FileResponse(index)
+        return ui_index_response(index)
 
     logger.info("Serving UI from %s", directory)
     return True
