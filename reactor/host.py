@@ -205,7 +205,9 @@ def mount_reactor_ui(app: FastAPI, ui: Path | str | None = None) -> bool:
         # Resolve and require the result to still be inside, so `..` and
         # absolute paths go nowhere. The same check an extension's assets get.
         candidate = (directory / ui_path).resolve() if ui_path else index
-        if candidate == index:
+        if candidate == index and index.is_file():
+            # Checked on every request: a rebuild empties the directory for a
+            # moment, and a missing page is the 404 below, not a server error.
             return ui_index_response(index)
         if candidate.is_file() and directory in candidate.parents:
             return FileResponse(candidate)
