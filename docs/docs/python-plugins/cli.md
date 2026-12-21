@@ -157,6 +157,7 @@ a command line and the shortest way to start one should not have got longer:
 reactor                       # the same as `reactor serve`
 reactor serve --port 9000
 reactor serve --reload        # restart on code changes
+reactor serve --no-ui         # the API alone, without the plugins page
 ```
 
 It says what it found and where it listens:

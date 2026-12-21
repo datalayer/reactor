@@ -1,6 +1,6 @@
 {
   "name": "@datalayer/reactor",
-  "version": "1.5.2",
+  "version": "1.5.6",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/datalayer/reactor.git"
@@ -43,6 +43,10 @@
     "./tools": {
       "types": "./lib/tools/index.d.ts",
       "import": "./lib/tools/index.js"
+    },
+    "./embed": {
+      "types": "./lib/embed/index.d.ts",
+      "import": "./lib/embed/index.js"
     }
   },
   "scripts": {
@@ -106,6 +110,9 @@
       ],
       "tools": [
         "lib/tools/index.d.ts"
+      ],
+      "embed": [
+        "lib/embed/index.d.ts"
       ],
       "*": [
         "lib/index.d.ts"

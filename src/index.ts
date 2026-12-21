@@ -18,3 +18,4 @@ export * from './core/origins';
 export * from './core/remote';
 export * from './core/federation';
 export * from './core/agentTools';
+export * from './core/artifacts';

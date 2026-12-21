@@ -23,7 +23,7 @@ how a host's *document* tools are defined, run, adapted and streamed.
 
 | Export | What it is |
 | --- | --- |
-| `ToolDefinition`, `ToolConfig`, `ToolParameters` | one tool, as a model is told it and as a host runs it |
+| `ToolDefinition`, `ToolConfig`, `ToolParameters`, `ToolAnnotations` | one tool, as a model is told it and as a host runs it |
 | `ToolOperation`, `ToolExecutionContext` | the operation behind a definition, and the context it runs in |
 | `ToolExecutor`, `DefaultExecutor` | where an operation's work is done |
 | `OperationRunner`, `formatResponse` | running one operation and formatting what it answers |
@@ -69,6 +69,8 @@ export const readCellTool: ToolDefinition<{ index: number }> = {
 | `config` | a `ToolConfig`: `confirmationMessage` and `invocationMessage` built from the parameters, `requiresConfirmation`, `canBeReferencedInPrompt`, a `priority` for ranking, and whatever a platform adds — the type has an index signature for that |
 | `tags` | categorization tags |
 | `streams` | the tool [streams](#how-streaming-results-flow): its call returns at once and the host keeps pushing events |
+| `annotations` | a `ToolAnnotations`: what the tool says of its own effects, in WebMCP's words — `readOnlyHint`, `untrustedContentHint`, `consequentialHint` |
+| `webmcp` | whether a browser's agent may call it too, [through WebMCP](/agent-tools/#offered-to-a-browsers-agent--webmcp): `true` offers it, `false` never does, left out it follows the platform's `webmcp` option; never offered when `config.requiresConfirmation` is set |
 
 A definition says nothing about *how* the tool runs — that is the operation's
 — and nothing about *which harness* calls it — that is the adapter's. That is

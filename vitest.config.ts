@@ -41,6 +41,10 @@ export default defineConfig({
         replacement: fileURLToPath(new URL('./src/tools/index.ts', import.meta.url)),
       },
       {
+        find: /^@datalayer\/reactor\/embed$/,
+        replacement: fileURLToPath(new URL('./src/embed/index.ts', import.meta.url)),
+      },
+      {
         find: /^@datalayer\/reactor\/react$/,
         replacement: fileURLToPath(new URL('./src/react/index.ts', import.meta.url)),
       },
@@ -56,12 +60,17 @@ export default defineConfig({
       // The plugins in this repo ship as their own packages, and their rules
       // are worth the same coverage as the core's.
       'plugins/*/__tests__/**/*.test.{ts,tsx}',
+      // The page a bare `reactor` serves.
+      'apps/base/__tests__/**/*.test.ts',
       // The reactor.ui example replays the session its Python half records.
       'examples/ui-channel/src/**/*.test.{ts,tsx}',
       // The extension template's browser half, read before it is generated.
       'examples/extension-template/*.test.ts',
     ],
-    environmentMatchGlobs: [['src/react/**', 'jsdom']],
+    environmentMatchGlobs: [
+      ['src/react/**', 'jsdom'],
+      ['src/embed/**', 'jsdom'],
+    ],
     setupFiles: ['./tests/vitest.setup.ts'],
     fileParallelism: false,
     pool: 'forks',

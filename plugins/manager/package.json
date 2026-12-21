@@ -1,6 +1,6 @@
 {
   "name": "@datalayer/reactor-manager",
-  "version": "1.5.2",
+  "version": "1.5.6",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/datalayer/reactor.git",

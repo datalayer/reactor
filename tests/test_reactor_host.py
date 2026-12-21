@@ -172,6 +172,41 @@ def test_the_base_server_names_no_plugin() -> None:
     assert client.get("/").status_code == 404
 
 
+def test_the_base_server_shows_its_plugins_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing asked for, `/` is the page the package ships."""
+    import reactor.host
+    from reactor import create_base_app
+
+    ui = build_ui(tmp_path)
+    asked: list[str] = []
+
+    def shipped(package_file: str, name: str) -> Path:
+        asked.append(name)
+        return ui
+
+    monkeypatch.setattr(reactor.host, "find_ui", shipped)
+    client = TestClient(create_base_app())
+    assert "Store" in client.get("/").text
+    assert asked == ["reactor"]
+    assert client.get("/plugins").headers["content-type"] == "application/json"
+
+
+def test_an_unbuilt_plugins_page_is_said(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A checkout where nobody built the page: the API works, and the log says why."""
+    import reactor.host
+    from reactor import create_base_app
+
+    monkeypatch.setattr(reactor.host, "find_ui", lambda *_: None)
+    client = TestClient(create_base_app())
+    assert client.get("/").status_code == 404
+    assert client.get("/plugins").status_code == 200
+    assert "make base-app" in caplog.text
+
+
 def test_the_base_server_serves_a_ui_when_pointed_at_one(tmp_path: Path) -> None:
     from reactor import create_base_app
 

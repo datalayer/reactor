@@ -1,0 +1,8 @@
+{
+  "label": "Embedding",
+  "position": 10,
+  "link": {
+    "type": "doc",
+    "id": "embedding/index"
+  }
+}

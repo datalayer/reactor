@@ -34,6 +34,18 @@ export default function App() {
 }
 ```
 
+`buildReactorFromPlugins` takes the platform's options as its second
+argument:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `strictPeerDependencies` | `false` | refuse to build when a plugin's required peer is missing |
+| `webmcp` | `false` | offer the page's tools to a browser's agent [through WebMCP](/agent-tools/#offered-to-a-browsers-agent--webmcp) by default; read as `reactor.webmcp` |
+
+```tsx
+const reactor = buildReactorFromPlugins([HeaderPlugin, StoreExtension], { webmcp: true });
+```
+
 `isBackendPluginAvailable` is the predicate that decides whether a component
 gated on [`requiredBackendPlugins`](/cross-tier-dependencies/) renders.
 Pass it as a hook result, not a bare function, so that the reactor is told when
