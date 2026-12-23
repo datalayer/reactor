@@ -55,13 +55,19 @@ class LocalMcpUnavailable(RuntimeError):
     """The host cannot serve its MCP server; the message says why."""
 
 
-def local_refusal(host_header: str | None, origin: str | None) -> str | None:
-    """Why a request to the local MCP server is refused, if it is."""
+def local_refusal(host_header: str | None, origin: str | None, scheme: str = "http") -> str | None:
+    """Why a request to the local MCP server is refused, if it is.
+
+    ``scheme`` is the one the request came in on. An origin is a scheme, a
+    host and a port: ``Origin`` has to be this host's in all three.
+    """
     hostname = urlsplit(f"//{host_header}").hostname if host_header else None
     if not hostname or not is_loopback(hostname):
         return "The MCP server answers this machine only."
-    if origin is not None and urlsplit(origin).netloc != host_header:
-        return "The MCP server answers this host's own page only."
+    if origin is not None:
+        asked = urlsplit(origin)
+        if asked.scheme.lower() != scheme.lower() or asked.netloc.lower() != (host_header or "").lower():
+            return "The MCP server answers this host's own page only."
     return None
 
 
@@ -81,7 +87,7 @@ class _LocalMcpDispatch:
             await self.app(scope, receive, send)
             return
         headers = {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in scope.get("headers", [])}
-        why = local_refusal(headers.get("host"), headers.get("origin"))
+        why = local_refusal(headers.get("host"), headers.get("origin"), scope.get("scheme", "http"))
         if why is not None:
             await JSONResponse({"detail": why}, status_code=403)(scope, receive, send)
             return
@@ -117,9 +123,15 @@ def include_local_mcp_server(
     async def lifespan(application: Any) -> AsyncIterator[Any]:
         # The MCP application's lifespan opens the task group its sessions
         # run in: in the host's own, so they are opened and closed in one task.
-        async with previous(application) as state:
-            async with mcp_app.router.lifespan_context(mcp_app):
-                yield state
+        # The host was started when it was built: it is stopped here, after
+        # the transport, whether the application ran or failed to start, so
+        # each extension's ``on_stop`` runs.
+        try:
+            async with previous(application) as state:
+                async with mcp_app.router.lifespan_context(mcp_app):
+                    yield state
+        finally:
+            host.stop()
 
     app.router.lifespan_context = lifespan
     app.add_middleware(_LocalMcpDispatch, mcp_app=mcp_app, path=path)

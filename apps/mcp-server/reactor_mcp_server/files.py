@@ -11,6 +11,13 @@ it. A path that leads outside — ``..``, an absolute path elsewhere, a symbolic
 link pointing away — is refused with the reason, never followed. There is no
 delete: a file is listed, read, created or replaced.
 
+A path is checked, then reached from the root itself: the root is opened, and
+each folder of the checked path is opened from the one above it, never
+through a link. A folder or a file swapped for a link after the check is
+refused, not followed, so no read, listing or write lands outside the root
+(where the system opens a file from an open folder: Linux and macOS; on
+Windows the checked path is opened by name).
+
 A new file is written at once. Replacing a file that exists takes the
 person's approval, and the server, not the caller, decides that the file
 exists: ``write_file`` on it answers an error naming the file, its size and
@@ -40,7 +47,8 @@ import secrets
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,6 +100,17 @@ _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _BINARY = getattr(os, "O_BINARY", 0)
 # A pipe or a device at the path is found out, not waited on.
 _NO_WAIT = getattr(os, "O_NONBLOCK", 0)
+_FOLDER = getattr(os, "O_DIRECTORY", 0)
+# Whether a file is opened from an open folder here, so that a path is walked
+# from the root one folder at a time, no link followed on the way.
+_ANCHORED = bool(
+    _NO_FOLLOW
+    and _FOLDER
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.mkdir in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+)
 
 
 class FilesToolError(ToolError):
@@ -114,6 +133,29 @@ class _Approval:
     current: str
     replacement: str
     expires: float
+
+
+class _Folder:
+    """One folder under the root, open: what is in it is reached from it, by name, no link followed."""
+
+    def __init__(self, path: Path, descriptor: int | None) -> None:
+        self.path = path
+        # None where the system cannot open from a folder: names are then read against the path.
+        self.descriptor = descriptor
+
+    def _at(self, name: str) -> str:
+        return name if self.descriptor is not None else str(self.path / name)
+
+    def open(self, name: str, flags: int, mode: int = 0o666) -> int:
+        """Open ``name`` of this folder: itself, never what a link at that name points to."""
+        return os.open(self._at(name), flags | _NO_FOLLOW | _BINARY, mode, dir_fd=self.descriptor)
+
+    def status(self, name: str) -> os.stat_result:
+        """What ``name`` of this folder is, a link read as a link."""
+        return os.stat(self._at(name), dir_fd=self.descriptor, follow_symlinks=False)
+
+    def names(self) -> list[str]:
+        return os.listdir(self.descriptor if self.descriptor is not None else self.path)
 
 
 def _digest(data: bytes) -> str:
@@ -213,49 +255,126 @@ class FilesExtension(McpExtension):
     def _relative(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix() or "."
 
+    @contextmanager
+    def _folder(self, folder: Path, *, create: bool = False) -> Iterator[_Folder]:
+        """``folder`` (checked: resolved, in the root), opened from the root down, no link followed.
+
+        Each folder is opened from the one above it, so one swapped for a link
+        since the check is refused by the system, never entered. ``create``
+        makes the folders that are missing.
+
+        :raises OSError: a folder is missing, is not a folder, or is now a link.
+        """
+        parts = folder.relative_to(self.root).parts
+        if not _ANCHORED:
+            if create:
+                folder.mkdir(parents=True, exist_ok=True)
+            yield _Folder(folder, None)
+            return
+        descriptor = os.open(self.root, os.O_RDONLY | _FOLDER | _NO_FOLLOW)
+        try:
+            for part in parts:
+                flags = os.O_RDONLY | _FOLDER | _NO_FOLLOW
+                try:
+                    below = os.open(part, flags, dir_fd=descriptor)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    try:
+                        os.mkdir(part, dir_fd=descriptor)
+                    except FileExistsError:
+                        pass
+                    below = os.open(part, flags, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = below
+            yield _Folder(folder, descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _status(self, path: Path) -> os.stat_result | None:
+        """What is at ``path`` (checked), reached from the root; None when nothing is, or it cannot be reached."""
+        if path == self.root:
+            return os.stat(self.root)
+        try:
+            with self._folder(path.parent) as folder:
+                return folder.status(path.name)
+        except OSError:
+            return None
+
     @tool(title="List Files", annotations=_READS)
     def list_files(self, path: str = ".") -> dict[str, Any]:
         """List a folder: its files and folders, each with its path (relative to the root) and size in bytes."""
-        folder = resolve_in_root(self.root, path)
-        if not folder.is_dir():
-            raise FilesToolError(f"{path!r} is not a folder.")
+        target = resolve_in_root(self.root, path)
+        found: list[tuple[str, os.stat_result]] = []
+        try:
+            with self._folder(target) as folder:
+                for name in folder.names():
+                    try:
+                        status = folder.status(name)
+                    except OSError:
+                        # Removed since the folder was read.
+                        continue
+                    if stat.S_ISLNK(status.st_mode):
+                        try:
+                            inside = resolve_in_root(self.root, str(target / name))
+                        except (PathOutsideRoot, OSError, RuntimeError):
+                            # A link that leads away, or in a circle, is not offered: it could not be read.
+                            continue
+                        pointed = self._status(inside)
+                        if pointed is None or stat.S_ISLNK(pointed.st_mode):
+                            # A link to nothing is not offered either, and the rest of the folder is.
+                            continue
+                        status = pointed
+                    found.append((name, status))
+        except OSError as error:
+            raise FilesToolError(f"{path!r} is not a folder.") from error
+        found.sort(key=lambda entry: (not stat.S_ISDIR(entry[1].st_mode), entry[0].lower()))
         entries: list[dict[str, Any]] = []
-        children = sorted(folder.iterdir(), key=lambda child: (not child.is_dir(), child.name.lower()))
-        for child in children[:MAX_LISTED]:
-            try:
-                inside = resolve_in_root(self.root, str(child))
-            except PathOutsideRoot:
-                # A link that leads away is not offered: it could not be read.
-                continue
-            is_dir = inside.is_dir()
+        for name, status in found[:MAX_LISTED]:
+            is_dir = stat.S_ISDIR(status.st_mode)
             entries.append(
                 {
-                    "name": child.name,
-                    "path": self._relative(child),
+                    "name": name,
+                    "path": self._relative(target / name),
                     "type": "directory" if is_dir else "file",
-                    **({} if is_dir else {"size": inside.stat().st_size}),
+                    **({} if is_dir else {"size": status.st_size}),
                 }
             )
         return {
-            "path": self._relative(folder),
+            "path": self._relative(target),
             "entries": entries,
-            "truncated": len(children) > MAX_LISTED,
+            "truncated": len(found) > MAX_LISTED,
         }
 
     @tool(title="Read File", annotations=_READS)
     def read_file(self, path: str) -> dict[str, Any]:
         """Read a text file (UTF-8, at most 1 MB): its path (relative to the root), its content and its size in bytes."""
         target = resolve_in_root(self.root, path)
-        if not target.is_file():
-            raise FilesToolError(f"{path!r} is not a file under {self.root}.")
-        size = target.stat().st_size
-        if size > MAX_FILE_BYTES:
-            raise FilesToolError(f"{path!r} is {size} bytes, more than the {MAX_FILE_BYTES} a read answers with.")
+        not_a_file = f"{path!r} is not a file under {self.root}."
+        if target == self.root:
+            raise FilesToolError(not_a_file)
         try:
-            content = target.read_text(encoding="utf-8")
+            with self._folder(target.parent) as folder:
+                descriptor = folder.open(target.name, os.O_RDONLY | _NO_WAIT)
+        except OSError as error:
+            raise FilesToolError(not_a_file) from error
+        # One file, opened once, is what is measured and what is read.
+        with os.fdopen(descriptor, "rb") as opened:
+            status = os.fstat(opened.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                raise FilesToolError(not_a_file)
+            if status.st_size > MAX_FILE_BYTES:
+                raise FilesToolError(
+                    f"{path!r} is {status.st_size} bytes, more than the {MAX_FILE_BYTES} a read answers with."
+                )
+            data = opened.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise FilesToolError(f"{path!r} is more than the {MAX_FILE_BYTES} bytes a read answers with.")
+        try:
+            content = data.decode("utf-8")
         except UnicodeDecodeError as error:
             raise FilesToolError(f"{path!r} is not UTF-8 text: read it in code instead.") from error
-        return {"path": self._relative(target), "content": content, "size": size}
+        return {"path": self._relative(target), "content": content, "size": len(data)}
 
     @tool(
         title="Write File",
@@ -268,36 +387,57 @@ class FilesExtension(McpExtension):
         Replacing a file that exists asks the person first: the page does, and leaves `approval` to them.
         """
         target = resolve_in_root(self.root, path)
-        if target == self.root or target.is_dir():
+        if target == self.root:
             raise FilesToolError(f"{path!r} is a folder, not a file.")
         data = content.encode("utf-8")
         if len(data) > MAX_FILE_BYTES:
             raise FilesToolError(f"The content is {len(data)} bytes, more than the {MAX_FILE_BYTES} a write takes.")
-        if not os.path.lexists(target):
-            if approval is not None:
-                # Spent all the same: it was for a file that is no longer there.
-                self._redeem(approval, target, data)
-                raise ApprovalRefused(f"{self._relative(target)!r} changed since the person approved: write again to ask them.")
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # Created, or refused: a file that appeared meanwhile is never written over.
-                descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW | _BINARY, 0o666)
-            except FileExistsError:
-                descriptor = None
-            except OSError as error:
-                raise FilesToolError(f"{path!r} cannot be written: {error.strerror}.") from error
-            if descriptor is not None:
-                with os.fdopen(descriptor, "wb") as created:
-                    created.write(data)
-                return _answer({"path": self._relative(target), "size": len(data), "created": True})
-        # It exists, whatever the caller says: one file, opened once, is what is read and what is written.
+        relative = self._relative(target)
+        changed = f"{relative!r} changed since the person approved: write again to ask them."
         try:
-            descriptor = os.open(target, os.O_RDWR | _NO_WAIT | _NO_FOLLOW | _BINARY)
+            # An approved write is for a file that exists: its folders are not made.
+            opened = self._folder(target.parent, create=approval is None)
+            folder = opened.__enter__()
+        except FileNotFoundError as error:
+            if approval is None:
+                raise FilesToolError(f"{path!r} cannot be written: {error.strerror}.") from error
+            # Spent all the same: it was for a file that is no longer there.
+            self._redeem(approval, target, data)
+            raise ApprovalRefused(changed) from error
         except OSError as error:
-            raise FilesToolError(f"{path!r} cannot be replaced: {error.strerror}.") from error
+            raise FilesToolError(f"{path!r} cannot be written: {error.strerror}.") from error
+        try:
+            if approval is None:
+                try:
+                    # Created, or refused: a file that is there, or appears meanwhile, is never written over.
+                    descriptor = folder.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise FilesToolError(f"{path!r} cannot be written: {error.strerror}.") from error
+                else:
+                    with os.fdopen(descriptor, "wb") as created:
+                        created.write(data)
+                    return _answer({"path": relative, "size": len(data), "created": True})
+            # It exists, whatever the caller says: one file, opened once, is what is read and what is written.
+            try:
+                descriptor = folder.open(target.name, os.O_RDWR | _NO_WAIT)
+            except FileNotFoundError as error:
+                if approval is None:
+                    raise FilesToolError(f"{path!r} cannot be replaced: {error.strerror}.") from error
+                self._redeem(approval, target, data)
+                raise ApprovalRefused(changed) from error
+            except IsADirectoryError as error:
+                raise FilesToolError(f"{path!r} is a folder, not a file.") from error
+            except OSError as error:
+                raise FilesToolError(f"{path!r} cannot be replaced: {error.strerror}.") from error
+        finally:
+            opened.__exit__(None, None, None)
         status = os.fstat(descriptor)
         if not stat.S_ISREG(status.st_mode):
             os.close(descriptor)
+            if stat.S_ISDIR(status.st_mode):
+                raise FilesToolError(f"{path!r} is a folder, not a file.")
             raise FilesToolError(f"{path!r} is not a regular file: it is left as it is.")
         with os.fdopen(descriptor, "r+b") as existing:
             current = _digest_of(existing)
@@ -305,11 +445,11 @@ class FilesExtension(McpExtension):
                 return self._ask(target, data, current, status)
             held = self._redeem(approval, target, data)
             if held.current != current:
-                raise ApprovalRefused(f"{self._relative(target)!r} changed since the person approved: write again to ask them.")
+                raise ApprovalRefused(changed)
             existing.seek(0)
             existing.truncate()
             existing.write(data)
-        return _answer({"path": self._relative(target), "size": len(data), "created": False})
+        return _answer({"path": relative, "size": len(data), "created": False})
 
     def _ask(self, target: Path, data: bytes, current: str, status: os.stat_result) -> CallToolResult:
         """The refusal of a write over an existing file: what it would replace, and the approval to ask for."""
