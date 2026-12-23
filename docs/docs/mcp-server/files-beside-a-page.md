@@ -20,9 +20,41 @@ default):
 | --- | --- |
 | `list_files(path=".")` | A folder's files and folders: each one's name, its path from the root, its type, a file's size. Folders first. |
 | `read_file(path)` | A UTF-8 text file, up to 1 MB: its path, its content, its size. |
-| `write_file(path, content)` | Creates a text file, with its folders, or replaces it whole. Answers its path, its size and whether it was created. |
+| `write_file(path, content)` | Creates a text file, with its folders, or replaces it whole — once the person approves. Answers its path, its size and whether it was created. |
 
 There is no delete.
+
+### Replacing a file asks the person first
+
+A new file is written at once. A file that **already exists** is replaced only
+once the person says yes:
+
+1. The agent calls `write_file` on a path that exists. The server checks the
+   folder itself — it never takes the caller's word for whether the file is
+   there — writes nothing, and answers an error the model reads (*'notes.md'
+   already exists (1203 bytes): replacing it needs the person's approval, and
+   nothing was written*). The result's `_meta`, under `datalayer.ai/approval`,
+   says what to ask: the path, the file's size and when it last changed, the
+   size of what would replace it, and a one-time approval.
+2. The page's chat shows the ask with its tool approvals: *Replace notes.md, a
+   file that already exists (1203 bytes now, 1450 bytes after)*, with
+   **Approve** and **Deny**. The agent's call waits for the answer.
+3. On **Approve**, the page repeats the same call with the approval in the
+   `approval` argument, and the file is replaced. On **Deny**, nothing is
+   written and the agent is told the person declined.
+
+The approval holds for **that path, the file as it was when asked, and the
+content offered**, once, for five minutes (`APPROVAL_SECONDS`). The server
+refuses it (`ApprovalRefused`, said to the model) when it is used for another
+path or other content, used a second time, expired, or when the file changed
+in the meantime — someone edited it by hand, say: the agent then writes again,
+and the person is asked again about the file as it is now.
+
+The model never sees the approval. `write_file` says in its own `_meta`
+(`{"datalayer.ai/approval": {"argument": "approval"}}`) which argument carries
+it, and the page agent leaves that argument out of the tool it offers the
+model, and drops it from any call the model makes. A client that cannot ask a
+person reads the refusal and leaves the file as it is.
 
 Every path is read against the root: a relative path from it, an absolute one
 as it is. Links and `..` are resolved first, and a path that then leads
@@ -116,3 +148,5 @@ It connects to the server with its MCP client, refuses a server that lists
 other tools than its host said, and gives the agent every tool the server
 lists, called on the server; the server's instructions follow the agent's
 prompt. A server that cannot be reached is said in the chat's place.
+What a tool asks the person — replacing a file, [above](#replacing-a-file-asks-the-person-first) —
+stands with the chat's tool approvals, and the call waits for their answer.

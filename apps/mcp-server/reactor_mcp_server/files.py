@@ -11,6 +11,17 @@ it. A path that leads outside — ``..``, an absolute path elsewhere, a symbolic
 link pointing away — is refused with the reason, never followed. There is no
 delete: a file is listed, read, created or replaced.
 
+A new file is written at once. Replacing a file that exists takes the
+person's approval, and the server, not the caller, decides that the file
+exists: ``write_file`` on it answers an error naming the file, its size and
+when it last changed, with a one-time approval in the result's ``_meta``
+(:data:`APPROVAL_META`). A client that asks a person — the page agent's chat —
+shows that, and on their yes repeats the call with the approval in the
+``approval`` argument. The approval holds for that path, the file as it was
+and the content offered, once, for :data:`APPROVAL_SECONDS`; any other use is
+refused. The model never sees it: the tool says in its own ``_meta`` which
+argument carries it, and the client keeps that argument from the model.
+
     from reactor_mcp_server import FilesExtension, build_host
 
     host = build_host([FilesExtension("/home/me/project")])
@@ -22,12 +33,20 @@ The tools are in the ``files`` toolset, on by default.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from reactor import PluginManifest
 
 from reactor_mcp_server.extension import McpExtension
@@ -53,6 +72,17 @@ _WRITES = ToolAnnotations(
 #: The most entries ``list_files`` answers with for one folder.
 MAX_LISTED = 1_000
 
+#: Where a tool says it may ask a person (its ``_meta``: the argument that
+#: carries the approval) and where its refusal holds the approval to ask for
+#: (the result's ``_meta``).
+APPROVAL_META = "datalayer.ai/approval"
+
+#: The argument of ``write_file`` that carries a person's approval.
+APPROVAL_ARGUMENT = "approval"
+
+#: How long an approval holds, in seconds, from the refusal that issued it.
+APPROVAL_SECONDS = 300
+
 
 class FilesToolError(ToolError):
     """A file tool refused: the message, which the model reads, says why."""
@@ -60,6 +90,31 @@ class FilesToolError(ToolError):
 
 class PathOutsideRoot(FilesToolError):
     """A path that leads outside the folder the tools work in."""
+
+
+class ApprovalRefused(FilesToolError):
+    """An approval that does not hold for this write: unknown, used, expired, or for another file or state."""
+
+
+@dataclass(frozen=True)
+class _Approval:
+    """What one approval holds for: a file as it was, replaced by one content, before a time."""
+
+    path: Path
+    current: str
+    replacement: str
+    expires: float
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _answer(content: dict[str, Any]) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(content))],
+        structured_content=content,
+    )
 
 
 def resolve_in_root(root: Path, path: str) -> Path:
@@ -95,13 +150,23 @@ class FilesExtension(McpExtension):
 
     :param root: the folder the tools work in, resolved once here; it has to
         exist and be a folder.
+    :param clock: the seconds an approval's lifetime is counted in; a test
+        moves it.
     """
 
-    def __init__(self, root: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         resolved = Path(root).expanduser().resolve(strict=False)
         if not resolved.is_dir():
             raise ValueError(f"The files tools work in a folder, and {root} is not one.")
         self.root = resolved
+        self._clock = clock
+        self._approvals: dict[str, _Approval] = {}
+        self._lock = threading.Lock()
 
     def manifest(self) -> PluginManifest:
         return PluginManifest(
@@ -120,7 +185,9 @@ class FilesExtension(McpExtension):
                 instructions=(
                     f"The file tools work in {self.root}; give paths relative to it. "
                     "A path outside it is refused. List a folder before you read in it, "
-                    "and never replace a file the person did not ask you to change."
+                    "and never replace a file the person did not ask you to change. "
+                    "A new file is written at once; replacing one that exists asks the "
+                    "person first, and when they decline, the file stays as it is."
                 ),
             ),
         )
@@ -172,19 +239,91 @@ class FilesExtension(McpExtension):
             raise FilesToolError(f"{path!r} is not UTF-8 text: read it in code instead.") from error
         return {"path": self._relative(target), "content": content, "size": size}
 
-    @tool(title="Write File", annotations=_WRITES)
-    def write_file(self, path: str, content: str) -> dict[str, Any]:
-        """Write a text file (UTF-8): created, with its folders, or replaced whole. Answers its path and size in bytes."""
+    @tool(
+        title="Write File",
+        annotations=_WRITES,
+        meta={APPROVAL_META: {"argument": APPROVAL_ARGUMENT}},
+    )
+    def write_file(self, path: str, content: str, approval: str | None = None) -> CallToolResult:
+        """Write a text file (UTF-8): created, with its folders, or replaced whole. Answers its path and size in bytes.
+
+        Replacing a file that exists asks the person first: the page does, and leaves `approval` to them.
+        """
         target = resolve_in_root(self.root, path)
         if target == self.root or target.is_dir():
             raise FilesToolError(f"{path!r} is a folder, not a file.")
         data = content.encode("utf-8")
         if len(data) > MAX_FILE_BYTES:
             raise FilesToolError(f"The content is {len(data)} bytes, more than the {MAX_FILE_BYTES} a write takes.")
+        if approval is not None:
+            self._redeem(approval, target, data)
+        elif target.exists():
+            return self._ask(target, data)
         created = not target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-        return {"path": self._relative(target), "size": len(data), "created": created}
+        return _answer({"path": self._relative(target), "size": len(data), "created": created})
+
+    def _ask(self, target: Path, data: bytes) -> CallToolResult:
+        """The refusal of a write over an existing file: what it would replace, and the approval to ask for."""
+        stat = target.stat()
+        token = secrets.token_urlsafe(24)
+        now = self._clock()
+        with self._lock:
+            # The approvals nobody answered in time go as new ones are issued.
+            for old in [key for key, held in self._approvals.items() if held.expires <= now]:
+                del self._approvals[old]
+            self._approvals[token] = _Approval(
+                path=target,
+                current=_digest(target.read_bytes()),
+                replacement=_digest(data),
+                expires=now + APPROVAL_SECONDS,
+            )
+        relative = self._relative(target)
+        asked = {
+            "token": token,
+            "path": relative,
+            "size": stat.st_size,
+            "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+            "replacement_size": len(data),
+            "expires_in": APPROVAL_SECONDS,
+        }
+        return CallToolResult(
+            content=[
+                TextContent(
+                    type="text",
+                    text=(
+                        f"{relative!r} already exists ({stat.st_size} bytes): replacing it needs "
+                        "the person's approval, and nothing was written. The page asks them; "
+                        "a client that cannot ask leaves the file as it is."
+                    ),
+                )
+            ],
+            is_error=True,
+            _meta={APPROVAL_META: asked},
+        )
+
+    def _redeem(self, token: str, target: Path, data: bytes) -> None:
+        """Use an approval, once: it holds for this path, the file as it was and this content, in time.
+
+        :raises ApprovalRefused: with why; the approval is spent either way.
+        """
+        with self._lock:
+            held = self._approvals.pop(token, None)
+        if held is None:
+            raise ApprovalRefused("This approval is unknown or already used: write again to ask the person.")
+        if held.expires <= self._clock():
+            raise ApprovalRefused("This approval has expired: write again to ask the person.")
+        if held.path != target:
+            raise ApprovalRefused(
+                f"This approval is for {self._relative(held.path)!r}, not {self._relative(target)!r}."
+            )
+        if held.replacement != _digest(data):
+            raise ApprovalRefused("This approval is for other content: write again to ask the person.")
+        if not target.is_file() or _digest(target.read_bytes()) != held.current:
+            raise ApprovalRefused(
+                f"{self._relative(target)!r} changed since the person approved: write again to ask them."
+            )
 
 
 def files_tool_note(name: str, note: str) -> tuple[str, ToolExtension]:

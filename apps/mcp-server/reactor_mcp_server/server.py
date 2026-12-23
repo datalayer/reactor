@@ -582,6 +582,7 @@ def put_on_server(server: MCPServer, specs: Iterable[ToolSpec]) -> MCPServer:
             title=spec.title or None,
             description=spec.documentation or None,
             annotations=spec.annotations,
+            meta=spec.meta or None,
         )
     return server
 

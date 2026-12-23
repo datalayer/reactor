@@ -31,7 +31,10 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from reactor_mcp_server import (
+    APPROVAL_META,
+    APPROVAL_SECONDS,
     FILES_TOOLS,
+    ApprovalRefused,
     FilesExtension,
     FilesToolError,
     LocalMcpUnavailable,
@@ -91,10 +94,13 @@ class TestTheFilesTools:
     def test_write_then_read_round_trips(self, root: Path) -> None:
         files = FilesExtension(root)
         written = files.write_file("drafts/plan.md", "Step one\n")
-        assert written == {"path": "drafts/plan.md", "size": 9, "created": True}
+        assert not written.is_error
+        assert written.structured_content == {
+            "path": "drafts/plan.md",
+            "size": 9,
+            "created": True,
+        }
         assert files.read_file("drafts/plan.md")["content"] == "Step one\n"
-        assert files.write_file("drafts/plan.md", "Step two\n")["created"] is False
-        assert (root / "drafts" / "plan.md").read_text(encoding="utf-8") == "Step two\n"
 
     def test_list_names_folders_first_with_paths_from_the_root(self, root: Path) -> None:
         (root / "a.txt").write_text("a", encoding="utf-8")
@@ -123,6 +129,105 @@ class TestTheFilesTools:
     def test_a_folder_is_not_written_over(self, root: Path) -> None:
         with pytest.raises(FilesToolError, match="is a folder"):
             FilesExtension(root).write_file("notes", "x")
+
+
+class _Clock:
+    """Seconds a test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _asked(answer) -> dict:
+    """The approval a refused write asks for, from the result's ``_meta``."""
+    assert answer.is_error
+    assert answer.meta is not None
+    return answer.meta[APPROVAL_META]
+
+
+class TestReplacingAFileAsksThePerson:
+    def test_a_new_file_is_written_at_once(self, root: Path) -> None:
+        answer = FilesExtension(root).write_file("drafts/new.md", "Fresh\n")
+        assert not answer.is_error and answer.meta is None
+        assert answer.structured_content["created"] is True
+        assert (root / "drafts" / "new.md").read_text(encoding="utf-8") == "Fresh\n"
+
+    def test_an_existing_file_is_refused_with_what_it_would_replace(self, root: Path) -> None:
+        answer = FilesExtension(root).write_file("notes/tea.md", "# Coffee\n")
+        asked = _asked(answer)
+        assert asked["path"] == "notes/tea.md"
+        assert asked["size"] == len("# Tea\n")
+        assert asked["replacement_size"] == len("# Coffee\n")
+        assert asked["expires_in"] == APPROVAL_SECONDS
+        assert asked["modified"].endswith("+00:00")
+        assert isinstance(asked["token"], str) and len(asked["token"]) >= 24
+        # What the model reads: the file exists, nothing was written; never the token.
+        said = answer.content[0].text
+        assert "already exists" in said and "nothing was written" in said
+        assert asked["token"] not in said
+        assert answer.structured_content is None
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+
+    def test_with_the_approval_the_file_is_replaced(self, root: Path) -> None:
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        answer = files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+        assert not answer.is_error
+        assert answer.structured_content == {
+            "path": "notes/tea.md",
+            "size": 9,
+            "created": False,
+        }
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Coffee\n"
+
+    def test_an_approval_for_another_path_is_refused(self, root: Path) -> None:
+        (root / "notes" / "milk.md").write_text("# Milk\n", encoding="utf-8")
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        with pytest.raises(ApprovalRefused, match="is for 'notes/tea.md', not 'notes/milk.md'"):
+            files.write_file("notes/milk.md", "# Coffee\n", approval=token)
+        assert (root / "notes" / "milk.md").read_text(encoding="utf-8") == "# Milk\n"
+
+    def test_an_approval_is_used_once(self, root: Path) -> None:
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+        with pytest.raises(ApprovalRefused, match="unknown or already used"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+
+    def test_a_refused_approval_is_spent_too(self, root: Path) -> None:
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        with pytest.raises(ApprovalRefused, match="other content"):
+            files.write_file("notes/tea.md", "# Something else\n", approval=token)
+        with pytest.raises(ApprovalRefused, match="unknown or already used"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+
+    def test_an_expired_approval_is_refused(self, root: Path) -> None:
+        clock = _Clock()
+        files = FilesExtension(root, clock=clock)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        clock.now += APPROVAL_SECONDS
+        with pytest.raises(ApprovalRefused, match="expired"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+
+    def test_an_approval_issued_before_the_file_changed_is_refused(self, root: Path) -> None:
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        (root / "notes" / "tea.md").write_text("# Tea, edited by hand\n", encoding="utf-8")
+        with pytest.raises(ApprovalRefused, match="changed since the person approved"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea, edited by hand\n"
+
+    def test_a_made_up_approval_is_refused(self, root: Path) -> None:
+        with pytest.raises(ApprovalRefused, match="unknown"):
+            FilesExtension(root).write_file("notes/tea.md", "# Coffee\n", approval="yes")
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
 
 
 def _host_app(root: Path) -> FastAPI:
@@ -218,6 +323,28 @@ class TestAnMcpClientOnTheHost:
         assert not wrote.is_error
         assert '"content": "hi"' in str(read.content) or "'content': 'hi'" in str(read.structured_content)
         assert (root / "hello.txt").read_text(encoding="utf-8") == "hi"
+
+    async def test_replacing_a_file_over_mcp_asks_then_takes_the_approval(self, served: str, root: Path) -> None:
+        async with connected(f"{served}/mcp") as session:
+            [write] = [item for item in (await session.list_tools()).tools if item.name == "write_file"]
+            refused = await session.call_tool("write_file", {"path": "notes/tea.md", "content": "# Coffee\n"})
+            unchanged = (root / "notes" / "tea.md").read_text(encoding="utf-8")
+            token = refused.meta[APPROVAL_META]["token"]
+            replaced = await session.call_tool(
+                "write_file",
+                {"path": "notes/tea.md", "content": "# Coffee\n", "approval": token},
+            )
+        # The tool says which argument carries the approval, for the client to keep from the model.
+        assert write.meta == {APPROVAL_META: {"argument": "approval"}}
+        assert refused.is_error and "already exists" in str(refused.content)
+        assert unchanged == "# Tea\n"
+        assert not replaced.is_error
+        assert replaced.structured_content == {
+            "path": "notes/tea.md",
+            "size": 9,
+            "created": False,
+        }
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Coffee\n"
 
     async def test_a_path_outside_is_answered_as_an_error(self, served: str) -> None:
         async with connected(f"{served}/mcp") as session:

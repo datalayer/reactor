@@ -30,9 +30,13 @@ from reactor_mcp_server.extension import (
     manifest_of,
 )
 from reactor_mcp_server.files import (
+    APPROVAL_ARGUMENT,
+    APPROVAL_META,
+    APPROVAL_SECONDS,
     FILES_TOOLS,
     FILES_TOOLSET,
     FilesExtension,
+    ApprovalRefused,
     FilesToolError,
     PathOutsideRoot,
     files_tool_note,
@@ -98,6 +102,10 @@ except Exception:  # pragma: no cover - not installed as a distribution
 
 __all__ = [
     "ADMISSIONS",
+    "APPROVAL_ARGUMENT",
+    "APPROVAL_META",
+    "APPROVAL_SECONDS",
+    "ApprovalRefused",
     "BuiltServer",
     "ENTRY_POINT_GROUP",
     "FILES_TOOLS",
