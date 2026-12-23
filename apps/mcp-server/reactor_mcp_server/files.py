@@ -37,13 +37,14 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -83,6 +84,15 @@ APPROVAL_ARGUMENT = "approval"
 #: How long an approval holds, in seconds, from the refusal that issued it.
 APPROVAL_SECONDS = 300
 
+#: The most approvals waiting at once: past it the oldest goes, and the person is asked again.
+MAX_PENDING_APPROVALS = 256
+
+# The file itself, never what a link put in its place since the path was resolved.
+_NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_BINARY = getattr(os, "O_BINARY", 0)
+# A pipe or a device at the path is found out, not waited on.
+_NO_WAIT = getattr(os, "O_NONBLOCK", 0)
+
 
 class FilesToolError(ToolError):
     """A file tool refused: the message, which the model reads, says why."""
@@ -108,6 +118,14 @@ class _Approval:
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _digest_of(file: BinaryIO) -> str:
+    """The digest of an open file, read in pieces: a file of any size, never held whole."""
+    digest = hashlib.sha256()
+    for piece in iter(lambda: file.read(1 << 20), b""):
+        digest.update(piece)
+    return digest.hexdigest()
 
 
 def _answer(content: dict[str, Any]) -> CallToolResult:
@@ -255,27 +273,58 @@ class FilesExtension(McpExtension):
         data = content.encode("utf-8")
         if len(data) > MAX_FILE_BYTES:
             raise FilesToolError(f"The content is {len(data)} bytes, more than the {MAX_FILE_BYTES} a write takes.")
-        if approval is not None:
-            self._redeem(approval, target, data)
-        elif target.exists():
-            return self._ask(target, data)
-        created = not target.exists()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        return _answer({"path": self._relative(target), "size": len(data), "created": created})
+        if not os.path.lexists(target):
+            if approval is not None:
+                # Spent all the same: it was for a file that is no longer there.
+                self._redeem(approval, target, data)
+                raise ApprovalRefused(f"{self._relative(target)!r} changed since the person approved: write again to ask them.")
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # Created, or refused: a file that appeared meanwhile is never written over.
+                descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_FOLLOW | _BINARY, 0o666)
+            except FileExistsError:
+                descriptor = None
+            except OSError as error:
+                raise FilesToolError(f"{path!r} cannot be written: {error.strerror}.") from error
+            if descriptor is not None:
+                with os.fdopen(descriptor, "wb") as created:
+                    created.write(data)
+                return _answer({"path": self._relative(target), "size": len(data), "created": True})
+        # It exists, whatever the caller says: one file, opened once, is what is read and what is written.
+        try:
+            descriptor = os.open(target, os.O_RDWR | _NO_WAIT | _NO_FOLLOW | _BINARY)
+        except OSError as error:
+            raise FilesToolError(f"{path!r} cannot be replaced: {error.strerror}.") from error
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            os.close(descriptor)
+            raise FilesToolError(f"{path!r} is not a regular file: it is left as it is.")
+        with os.fdopen(descriptor, "r+b") as existing:
+            current = _digest_of(existing)
+            if approval is None:
+                return self._ask(target, data, current, status)
+            held = self._redeem(approval, target, data)
+            if held.current != current:
+                raise ApprovalRefused(f"{self._relative(target)!r} changed since the person approved: write again to ask them.")
+            existing.seek(0)
+            existing.truncate()
+            existing.write(data)
+        return _answer({"path": self._relative(target), "size": len(data), "created": False})
 
-    def _ask(self, target: Path, data: bytes) -> CallToolResult:
+    def _ask(self, target: Path, data: bytes, current: str, status: os.stat_result) -> CallToolResult:
         """The refusal of a write over an existing file: what it would replace, and the approval to ask for."""
-        stat = target.stat()
         token = secrets.token_urlsafe(24)
         now = self._clock()
         with self._lock:
             # The approvals nobody answered in time go as new ones are issued.
             for old in [key for key, held in self._approvals.items() if held.expires <= now]:
                 del self._approvals[old]
+            # And the oldest, past what may wait: a caller that keeps writing cannot fill the memory.
+            while len(self._approvals) >= MAX_PENDING_APPROVALS:
+                del self._approvals[next(iter(self._approvals))]
             self._approvals[token] = _Approval(
                 path=target,
-                current=_digest(target.read_bytes()),
+                current=current,
                 replacement=_digest(data),
                 expires=now + APPROVAL_SECONDS,
             )
@@ -283,8 +332,8 @@ class FilesExtension(McpExtension):
         asked = {
             "token": token,
             "path": relative,
-            "size": stat.st_size,
-            "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+            "size": status.st_size,
+            "modified": datetime.fromtimestamp(status.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
             "replacement_size": len(data),
             "expires_in": APPROVAL_SECONDS,
         }
@@ -293,7 +342,7 @@ class FilesExtension(McpExtension):
                 TextContent(
                     type="text",
                     text=(
-                        f"{relative!r} already exists ({stat.st_size} bytes): replacing it needs "
+                        f"{relative!r} already exists ({status.st_size} bytes): replacing it needs "
                         "the person's approval, and nothing was written. The page asks them; "
                         "a client that cannot ask leaves the file as it is."
                     ),
@@ -303,8 +352,8 @@ class FilesExtension(McpExtension):
             _meta={APPROVAL_META: asked},
         )
 
-    def _redeem(self, token: str, target: Path, data: bytes) -> None:
-        """Use an approval, once: it holds for this path, the file as it was and this content, in time.
+    def _redeem(self, token: str, target: Path, data: bytes) -> _Approval:
+        """Use an approval, once: it holds for this path and this content, in time; the caller checks the file.
 
         :raises ApprovalRefused: with why; the approval is spent either way.
         """
@@ -320,10 +369,7 @@ class FilesExtension(McpExtension):
             )
         if held.replacement != _digest(data):
             raise ApprovalRefused("This approval is for other content: write again to ask the person.")
-        if not target.is_file() or _digest(target.read_bytes()) != held.current:
-            raise ApprovalRefused(
-                f"{self._relative(target)!r} changed since the person approved: write again to ask them."
-            )
+        return held
 
 
 def files_tool_note(name: str, note: str) -> tuple[str, ToolExtension]:

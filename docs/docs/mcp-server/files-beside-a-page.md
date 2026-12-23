@@ -50,6 +50,13 @@ path or other content, used a second time, expired, or when the file changed
 in the meantime — someone edited it by hand, say: the agent then writes again,
 and the person is asked again about the file as it is now.
 
+The check and the write are on one open file: a file that appears while a new
+one is being created is asked about, never written over, and a symbolic link
+put at the path after it was read is not followed. Only a regular file is
+replaced — a pipe or a device at the path is refused. At most 256 approvals
+wait at once (`MAX_PENDING_APPROVALS`); past that the oldest is dropped, and
+the person is asked again.
+
 The model never sees the approval. `write_file` says in its own `_meta`
 (`{"datalayer.ai/approval": {"argument": "approval"}}`) which argument carries
 it, and the page agent leaves that argument out of the tool it offers the

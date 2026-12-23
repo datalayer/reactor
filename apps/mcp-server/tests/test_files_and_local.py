@@ -45,6 +45,7 @@ from reactor_mcp_server import (
     require_loopback,
     resolve_in_root,
 )
+from reactor_mcp_server.files import MAX_PENDING_APPROVALS
 
 
 @pytest.fixture
@@ -227,6 +228,174 @@ class TestReplacingAFileAsksThePerson:
     def test_a_made_up_approval_is_refused(self, root: Path) -> None:
         with pytest.raises(ApprovalRefused, match="unknown"):
             FilesExtension(root).write_file("notes/tea.md", "# Coffee\n", approval="yes")
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+
+
+class TestAnApprovalCannotBeTurned:
+    """What a caller that wants to write without the person tries."""
+
+    def test_another_spelling_of_the_path_asks_too_and_its_approval_holds_for_the_file(self, root: Path) -> None:
+        files = FilesExtension(root)
+        for spelling in ("./notes/tea.md", "notes/../notes/tea.md", "notes//tea.md", str(root / "notes" / "tea.md")):
+            assert _asked(files.write_file(spelling, "# Coffee\n"))["path"] == "notes/tea.md"
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+        token = _asked(files.write_file("./notes/tea.md", "# Coffee\n"))["token"]
+        assert not files.write_file("notes/../notes/tea.md", "# Coffee\n", approval=token).is_error
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Coffee\n"
+
+    def test_a_link_to_a_file_asks_about_the_file_it_leads_to(self, root: Path) -> None:
+        os.symlink(root / "notes" / "tea.md", root / "alias.md")
+        asked = _asked(FilesExtension(root).write_file("alias.md", "# Coffee\n"))
+        assert asked["path"] == "notes/tea.md"
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+
+    def test_an_approval_does_not_open_a_path_outside(self, root: Path) -> None:
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "mine"))["token"]
+        for outside in ("../secret.txt", str(root.parent / "secret.txt")):
+            with pytest.raises(PathOutsideRoot):
+                files.write_file(outside, "mine", approval=token)
+        os.symlink(root.parent / "secret.txt", root / "away.txt")
+        with pytest.raises(PathOutsideRoot):
+            files.write_file("away.txt", "mine", approval=token)
+        assert (root.parent / "secret.txt").read_text(encoding="utf-8") == "not yours"
+
+    def test_a_dangling_link_pointing_away_creates_nothing_outside(self, root: Path) -> None:
+        os.symlink(root.parent / "not-there.txt", root / "dangling.txt")
+        with pytest.raises(PathOutsideRoot):
+            FilesExtension(root).write_file("dangling.txt", "mine")
+        assert not (root.parent / "not-there.txt").exists()
+
+    def test_a_link_swapped_in_after_the_approval_is_not_followed(self, root: Path) -> None:
+        files = FilesExtension(root)
+        (root.parent / "secret.txt").write_text("# Tea\n", encoding="utf-8")  # the same content as the file
+        token = _asked(files.write_file("notes/tea.md", "mine"))["token"]
+        (root / "notes" / "tea.md").unlink()
+        os.symlink(root.parent / "secret.txt", root / "notes" / "tea.md")
+        with pytest.raises(PathOutsideRoot):
+            files.write_file("notes/tea.md", "mine", approval=token)
+        assert (root.parent / "secret.txt").read_text(encoding="utf-8") == "# Tea\n"
+
+    def test_a_link_put_at_the_path_once_it_is_resolved_is_not_followed(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The race itself: the path was read as a plain file, and a link stands there when it is opened."""
+        files = FilesExtension(root)
+        target = (root / "notes" / "tea.md").resolve()
+        token = _asked(files.write_file("notes/tea.md", "mine"))["token"]
+        target.unlink()
+        os.symlink(root.parent / "secret.txt", target)
+        monkeypatch.setattr("reactor_mcp_server.files.resolve_in_root", lambda _root, _path: target)
+        with pytest.raises(FilesToolError, match="cannot be replaced"):
+            files.write_file("notes/tea.md", "mine", approval=token)
+        with pytest.raises(FilesToolError, match="cannot be replaced"):
+            files.write_file("notes/tea.md", "mine")
+        assert (root.parent / "secret.txt").read_text(encoding="utf-8") == "not yours"
+
+    def test_a_file_that_appears_while_a_new_one_is_written_is_asked_about_not_replaced(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The race of a creation: nothing was there when looked at, a file is when it is opened."""
+        files = FilesExtension(root)
+        appeared = root / "appeared.md"
+        real = os.path.lexists
+
+        def lexists(path) -> bool:
+            there = real(path)
+            if Path(path) == appeared.resolve() and not there:
+                appeared.write_text("By hand\n", encoding="utf-8")
+            return there
+
+        monkeypatch.setattr("reactor_mcp_server.files.os.path.lexists", lexists)
+        asked = _asked(files.write_file("appeared.md", "By the agent\n"))
+        assert asked["path"] == "appeared.md" and asked["size"] == len("By hand\n")
+        assert appeared.read_text(encoding="utf-8") == "By hand\n"
+
+    def test_an_approval_for_a_file_since_deleted_is_refused_and_creates_nothing(self, root: Path) -> None:
+        files = FilesExtension(root)
+        token = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        (root / "notes" / "tea.md").unlink()
+        with pytest.raises(ApprovalRefused, match="changed since the person approved"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+        assert not (root / "notes" / "tea.md").exists()
+        with pytest.raises(ApprovalRefused, match="unknown or already used"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=token)
+
+    def test_a_made_up_approval_does_not_create_a_file_either(self, root: Path) -> None:
+        with pytest.raises(ApprovalRefused):
+            FilesExtension(root).write_file("brand-new.md", "x", approval="yes")
+        assert not (root / "brand-new.md").exists()
+
+    def test_an_empty_approval_is_an_approval_and_is_refused(self, root: Path) -> None:
+        with pytest.raises(ApprovalRefused, match="unknown"):
+            FilesExtension(root).write_file("notes/tea.md", "# Coffee\n", approval="")
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
+
+    def test_two_approvals_for_one_file_only_the_first_used_writes(self, root: Path) -> None:
+        files = FilesExtension(root)
+        first = _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]
+        second = _asked(files.write_file("notes/tea.md", "# Milk\n"))["token"]
+        assert first != second
+        assert not files.write_file("notes/tea.md", "# Milk\n", approval=second).is_error
+        # The first was for the file as it was: the person is asked again about it as it is now.
+        with pytest.raises(ApprovalRefused, match="changed since the person approved"):
+            files.write_file("notes/tea.md", "# Coffee\n", approval=first)
+        assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Milk\n"
+
+    def test_the_same_content_as_the_file_is_asked_about_too(self, root: Path) -> None:
+        assert _asked(FilesExtension(root).write_file("notes/tea.md", "# Tea\n"))["replacement_size"] == 6
+
+    def test_an_approval_of_one_server_is_unknown_to_another(self, root: Path) -> None:
+        token = _asked(FilesExtension(root).write_file("notes/tea.md", "# Coffee\n"))["token"]
+        with pytest.raises(ApprovalRefused, match="unknown"):
+            FilesExtension(root).write_file("notes/tea.md", "# Coffee\n", approval=token)
+
+    def test_the_approvals_waiting_are_bounded_and_the_oldest_goes(self, root: Path) -> None:
+        files = FilesExtension(root)
+        first = _asked(files.write_file("notes/tea.md", "# 0\n"))["token"]
+        for turn in range(MAX_PENDING_APPROVALS):
+            latest = _asked(files.write_file("notes/tea.md", f"# {turn + 1}\n"))["token"]
+        assert len(files._approvals) == MAX_PENDING_APPROVALS
+        with pytest.raises(ApprovalRefused, match="unknown or already used"):
+            files.write_file("notes/tea.md", "# 0\n", approval=first)
+        assert not files.write_file("notes/tea.md", f"# {MAX_PENDING_APPROVALS}\n", approval=latest).is_error
+
+    def test_the_approvals_nobody_answered_in_time_are_forgotten(self, root: Path) -> None:
+        clock = _Clock()
+        files = FilesExtension(root, clock=clock)
+        for turn in range(5):
+            files.write_file("notes/tea.md", f"# {turn}\n")
+        clock.now += APPROVAL_SECONDS
+        files.write_file("notes/tea.md", "# Later\n")
+        assert len(files._approvals) == 1
+
+    def test_no_refusal_says_an_approval_that_holds(self, root: Path) -> None:
+        """Whatever the model reads of a refusal, no approval still waiting is in it."""
+        (root / "notes" / "milk.md").write_text("# Milk\n", encoding="utf-8")
+        files = FilesExtension(root)
+        said: list[str] = []
+        answer = files.write_file("notes/tea.md", "# Coffee\n")
+        said.append(answer.model_dump_json(exclude={"meta"}, by_alias=True))
+        for path, content, approval in (
+            ("notes/milk.md", "# Coffee\n", _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]),
+            ("notes/tea.md", "# Other\n", _asked(files.write_file("notes/tea.md", "# Coffee\n"))["token"]),
+            ("notes/tea.md", "# Coffee\n", "made-up"),
+        ):
+            with pytest.raises(ApprovalRefused) as refused:
+                files.write_file(path, content, approval=approval)
+            said.append(str(refused.value))
+        waiting = list(files._approvals)
+        assert waiting and not any(token in text for token in waiting for text in said)
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+    def test_a_pipe_at_the_path_is_refused_and_not_waited_on(self, root: Path) -> None:
+        os.mkfifo(root / "pipe")
+        with pytest.raises(FilesToolError, match="not a regular file"):
+            FilesExtension(root).write_file("pipe", "x")
+
+    def test_a_folder_that_is_a_file_is_said_not_raised_raw(self, root: Path) -> None:
+        with pytest.raises(FilesToolError, match="cannot be"):
+            FilesExtension(root).write_file("notes/tea.md/inside.md", "x")
         assert (root / "notes" / "tea.md").read_text(encoding="utf-8") == "# Tea\n"
 
 
