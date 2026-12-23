@@ -1,6 +1,6 @@
 {
   "name": "@datalayer/reactor-shell",
-  "version": "1.5.9",
+  "version": "1.5.11",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/datalayer/reactor.git",
@@ -9,7 +9,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "description": "The shell plugin of a Datalayer Reactor platform — a generic view point, a segmented selector that shows nothing until plugins contribute, a choice store, and a cycle command.",
+  "description": "The shell plugin of a Datalayer Reactor platform \u2014 a generic view point, a segmented selector that shows nothing until plugins contribute, a choice store, and a cycle command.",
   "license": "BSD-3-Clause",
   "type": "module",
   "main": "lib/index.js",
@@ -31,6 +31,7 @@
     "views"
   ],
   "dependencies": {
+    "@datalayer/primer-addons": "^1.0.23",
     "@primer/react": "^37.31.0"
   },
   "devDependencies": {

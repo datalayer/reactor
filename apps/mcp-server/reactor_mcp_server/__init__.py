@@ -29,6 +29,27 @@ from reactor_mcp_server.extension import (
     load_extensions,
     manifest_of,
 )
+from reactor_mcp_server.files import (
+    APPROVAL_ARGUMENT,
+    APPROVAL_META,
+    APPROVAL_SECONDS,
+    FILES_TOOLS,
+    FILES_TOOLSET,
+    FilesExtension,
+    ApprovalRefused,
+    FilesToolError,
+    PathOutsideRoot,
+    files_tool_note,
+    resolve_in_root,
+)
+from reactor_mcp_server.local import (
+    LOCAL_MCP_PATH,
+    LocalMcpUnavailable,
+    describe_local_mcp_server,
+    include_local_mcp_server,
+    local_mcp_line,
+    require_loopback,
+)
 from reactor_mcp_server.oauth import (
     JWTVerifier,
     OAuth,
@@ -77,13 +98,23 @@ try:
 
     __version__ = _distribution_version("reactor_mcp_server")
 except Exception:  # pragma: no cover - not installed as a distribution
-    __version__ = "1.5.9"
+    __version__ = "1.5.11"
 
 __all__ = [
     "ADMISSIONS",
+    "APPROVAL_ARGUMENT",
+    "APPROVAL_META",
+    "APPROVAL_SECONDS",
+    "ApprovalRefused",
     "BuiltServer",
     "ENTRY_POINT_GROUP",
+    "FILES_TOOLS",
+    "FILES_TOOLSET",
+    "FilesExtension",
+    "FilesToolError",
     "LIST_SERVER_TOOLSETS",
+    "LOCAL_MCP_PATH",
+    "LocalMcpUnavailable",
     "Handler",
     "JWTVerifier",
     "McpExtension",
@@ -91,6 +122,7 @@ __all__ = [
     "OAuth",
     "OAuthExtension",
     "PROMPTS",
+    "PathOutsideRoot",
     "PROTECTED_RESOURCES",
     "ProtectedResource",
     "RESOURCES",
@@ -107,14 +139,20 @@ __all__ = [
     "activation_key",
     "active_toolsets",
     "build_host",
+    "describe_local_mcp_server",
+    "files_tool_note",
     "create_mcp_app",
     "current_access_token",
+    "include_local_mcp_server",
+    "local_mcp_line",
     "load_extensions",
     "manifest_of",
     "on_toolset",
     "parse_selection",
     "put_on_server",
+    "require_loopback",
     "resolve",
+    "resolve_in_root",
     "tool",
     "tool_spec_of",
     "unknown_names",

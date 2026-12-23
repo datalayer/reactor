@@ -120,6 +120,19 @@ app = create_mcp_app(host, path="/mcp")
 per-tenant scoping and disposal work as they do for any other reactor plugin,
 and a server is built once per distinct set of toolsets and shared.
 
+## Files, beside a page
+
+`FilesExtension(root)` offers `list_files`, `read_file` and `write_file` on
+the files under one folder (no delete); a path that leads outside it — `..`,
+an absolute path elsewhere, a symbolic link pointing away — is refused with
+the reason. `include_local_mcp_server(app, extensions, name=...)` serves a
+server of them at `/mcp` of a host that serves a page on the person's
+machine, answering that machine's own page only, and
+`describe_local_mcp_server(host)` is what the host's `/config` says of it, so
+the page's agent connects to it. `datalayer docs server`, `datalayer decks
+server`, `datalayer cells server` and `jupyter-react server` serve their
+agent this way.
+
 ## OAuth
 
 A host is made an OAuth 2.1 protected resource — the MCP authorization

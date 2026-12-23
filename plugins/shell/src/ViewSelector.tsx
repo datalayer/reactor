@@ -24,7 +24,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Box, SegmentedControl } from "@primer/react";
+import { SegmentedControl } from "@primer/react";
+import { Box } from "@datalayer/primer-addons";
 import type { ContributionPoint } from "@datalayer/reactor";
 import { useContributions } from "@datalayer/reactor/react";
 import {
