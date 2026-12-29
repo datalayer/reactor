@@ -146,3 +146,54 @@ def test_every_public_name_is_importable():
     assert reactor.SlashCommandRegistry.__name__ == "SlashCommandRegistry"
     with pytest.raises(AttributeError):
         reactor.not_a_name  # noqa: B018
+
+
+def test_the_registration_options_reach_the_loaded_group(lazy_module):
+    host = Typer(name="host")
+    add_lazy_typer(
+        host,
+        f"{lazy_module}:app",
+        name="hello-group",
+        help=LINE,
+        context_settings={"help_option_names": ["-h", "--help"]},
+    )
+
+    result = runner.invoke(host, ["hello-group", "-h"])
+    output = plain(result.output)
+
+    assert result.exit_code == 0, output
+    # The application's long help, not the listing's line only.
+    assert "The long help of the group." in output
+    assert runner.invoke(host, ["hello-group", "hello", "Ada"]).output == "hello Ada\n"
+
+
+def test_a_registration_callback_replaces_the_application_s(lazy_module):
+    calls = []
+    host = Typer(name="host")
+    add_lazy_typer(
+        host,
+        f"{lazy_module}:app",
+        name="hello-group",
+        help=LINE,
+        callback=lambda: calls.append("registered"),
+        invoke_without_command=True,
+    )
+
+    result = runner.invoke(host, ["hello-group"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == ["registered"]
+
+
+def test_sandbox_executor_is_importable_from_both_modules():
+    from reactor.executor import SandboxExecutor
+    from reactor.sandbox import SandboxExecutor as FromSandbox
+
+    assert FromSandbox is SandboxExecutor
+
+
+def test_import_reactor_cli_and_executor_load_no_fastapi():
+    code = "import sys, reactor.cli, reactor.executor, reactor.reactor; print('fastapi' in sys.modules)"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+
+    assert result.stdout.strip() == "False"

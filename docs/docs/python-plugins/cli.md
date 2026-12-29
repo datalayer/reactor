@@ -114,7 +114,10 @@ class CatalogPlugin:
 The host's `--help` lists `catalog` with that line and imports nothing;
 `catalog songs`, `catalog --help` and the completion of its commands import
 `catalog.cli` then. Keep the line the same as the application's own help, with
-a test. `import reactor` and `import reactor.cli` load no server code either:
+a test. The other keywords are `add_typer`'s (`context_settings`, `callback`,
+`hidden`…) and apply to the loaded group too: with
+`context_settings={"help_option_names": ["-h", "--help"]}`, `catalog -h` shows
+its help. `import reactor` and `import reactor.cli` load no server code either:
 the package's names are imported from their modules when first used.
 
 ## Being discovered
