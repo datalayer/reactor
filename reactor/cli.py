@@ -42,17 +42,20 @@ import contextvars
 import inspect
 import logging
 import re
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 import typer
+import typer.main
 from typer.core import TyperCommand, TyperGroup
 from typer.models import DefaultPlaceholder
 
 from .extensions import EXTENSION_ENTRY_POINT_GROUP
-from .reactor import PluginPlatform
 
 if TYPE_CHECKING:
+    from .reactor import PluginPlatform
+
     # For the annotations only. Typer drives Click's classes up to 0.2x and
     # its own copy of them after: nothing here may test against Click's.
     import click
@@ -145,6 +148,8 @@ def load_platform(*, discover: bool = True) -> PluginPlatform:
     The same discovery the server does, so `reactor commands list` and the
     running server agree about what exists.
     """
+    from .reactor import PluginPlatform
+
     platform = PluginPlatform()
     if discover:
         platform.discover_extensions(EXTENSION_ENTRY_POINT_GROUP)
@@ -337,6 +342,68 @@ class Typer(typer.Typer):
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         alphabetical(self)
         return super().__call__(*args, **kwargs)
+
+
+class LazyTyperGroup(TyperGroup):
+    """A command group listed by its name and its line, its application imported when it runs.
+
+    What :func:`add_lazy_typer` registers. A listing (``--help`` of the host,
+    completion of its names) reads the name and the line given at registration
+    and imports nothing; anything that reaches *into* the group — running one
+    of its commands, its own ``--help``, completing its commands — goes
+    through :meth:`make_context`, which imports the application then and hands
+    the context of its real group: Click runs ``sub_ctx.command``, and so does
+    completion.
+    """
+
+    #: ``"module:attribute"`` of the Typer application, set on the class
+    #: :func:`add_lazy_typer` makes for it.
+    target: str = ""
+
+    def load(self) -> click.Command:
+        """The group of the application, as ``add_typer`` builds it on the host, imported once."""
+        loaded = self.__dict__.get("_loaded")
+        if loaded is None:
+            module, _, attribute = self.target.partition(":")
+            application = getattr(import_module(module), attribute)
+            holder = Typer(rich_markup_mode=getattr(self, "rich_markup_mode", None) or "rich")
+            holder.add_typer(application, name=self.name)
+            # A group of none is no click group: one command keeps it one.
+            holder.command("-")(lambda: None)
+            loaded = typer.main.get_group(holder).commands[self.name]
+            self._loaded = loaded
+        return loaded
+
+    def make_context(
+        self,
+        info_name: str | None,
+        args: list[str],
+        parent: click.Context | None = None,
+        **extra: Any,
+    ) -> click.Context:
+        return self.load().make_context(info_name, args, parent=parent, **extra)
+
+
+def add_lazy_typer(cli: typer.Typer, target: str, *, name: str, help: str, **kwargs: Any) -> None:
+    """Add the Typer application at ``target`` to ``cli`` as the group ``name``, imported when it runs.
+
+    How a plugin's ``provide_cli`` adds a command group without importing it::
+
+        def provide_cli(self, cli):
+            from reactor.cli import add_lazy_typer
+
+            add_lazy_typer(cli, "my_package.cli:app", name="mine", help="What my commands do.")
+
+    ``help`` is the line the host's listing shows (the application's own help
+    shows once it is loaded): the package keeps the two the same, with a test.
+    A host lists every installed plugin's group at each ``--help``; a plugin
+    whose commands import a framework would otherwise make every command line
+    wait for it. The other keywords are ``add_typer``'s (``hidden``,
+    ``rich_help_panel``…). An application that cannot be imported fails the
+    command that reaches it, not the listing.
+    """
+    group_class = type(f"LazyTyperGroup[{target}]", (LazyTyperGroup,), {"target": target, "__module__": __name__})
+    cli.add_typer(typer.Typer(), name=name, help=help, cls=group_class, **kwargs)
 
 
 #: The longest one-line description that does not wrap in a 120-column listing

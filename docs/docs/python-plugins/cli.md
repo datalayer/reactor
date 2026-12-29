@@ -97,6 +97,26 @@ The reactor stays framework-agnostic — it hands the object over, and the plugi
 knows what it is. A plugin that fails to register is skipped with a warning,
 never fatal: one broken extension must not take the whole command line down.
 
+### A group imported when it runs
+
+A host lists every installed plugin's group at each `--help`, so a plugin whose
+commands import a framework makes every command line wait for it. Give the
+group's name and the line its listing shows, and where the application lives:
+
+```python
+class CatalogPlugin:
+    def provide_cli(self, cli) -> None:
+        from reactor.cli import add_lazy_typer
+
+        add_lazy_typer(cli, "catalog.cli:app", name="catalog", help="The song catalog.")
+```
+
+The host's `--help` lists `catalog` with that line and imports nothing;
+`catalog songs`, `catalog --help` and the completion of its commands import
+`catalog.cli` then. Keep the line the same as the application's own help, with
+a test. `import reactor` and `import reactor.cli` load no server code either:
+the package's names are imported from their modules when first used.
+
 ## Being discovered
 
 Declare an entry point in the distribution that ships the plugin. The entry
