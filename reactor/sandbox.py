@@ -2,9 +2,7 @@
 #
 # BSD 3-Clause License
 
-"""Sandboxes: a timeout boundary for plugin operations, and a host's code sandbox.
-
-:class:`SandboxExecutor` bounds a plugin operation in time.
+"""A host's code sandbox.
 
 :class:`LocalCodeSandbox` is the code sandbox a host started on a person's
 machine gives the agent of its interface: a Jupyter kernel (the
@@ -27,7 +25,6 @@ from __future__ import annotations
 import ipaddress
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -35,23 +32,6 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
-
-
-class SandboxExecutor:
-    """A light sandbox facade with timeout boundaries for plugin operations."""
-
-    def __init__(self, max_workers: int = 8):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
-
-    def run(self, fn: Callable[..., Any], *args: Any, timeout: float = 3.0, **kwargs: Any) -> Any:
-        future = self._executor.submit(fn, *args, **kwargs)
-        try:
-            return future.result(timeout=timeout)
-        except TimeoutError as exc:
-            raise RuntimeError("Sandbox execution timeout") from exc
-
-    def shutdown(self) -> None:
-        self._executor.shutdown(wait=False)
 
 
 #: Where a host serves its code sandbox: ``GET`` describes it, ``POST /execute`` runs code.
