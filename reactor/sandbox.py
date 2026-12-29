@@ -33,6 +33,10 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+# Its home is :mod:`reactor.executor` (no FastAPI, for the platform a command
+# line builds); still importable from here, where it was first.
+from .executor import SandboxExecutor  # noqa: F401
+
 
 #: Where a host serves its code sandbox: ``GET`` describes it, ``POST /execute`` runs code.
 SANDBOX_ROUTE = "/sandbox"

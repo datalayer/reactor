@@ -360,6 +360,10 @@ class LazyTyperGroup(TyperGroup):
     #: :func:`add_lazy_typer` makes for it.
     target: str = ""
 
+    #: The keywords given to :func:`add_lazy_typer` beside ``help``, which the
+    #: real group is built with too: ``context_settings``, ``callback``…
+    options: dict[str, Any] = {}
+
     def load(self) -> click.Command:
         """The group of the application, as ``add_typer`` builds it on the host, imported once."""
         loaded = self.__dict__.get("_loaded")
@@ -367,7 +371,7 @@ class LazyTyperGroup(TyperGroup):
             module, _, attribute = self.target.partition(":")
             application = getattr(import_module(module), attribute)
             holder = Typer(rich_markup_mode=getattr(self, "rich_markup_mode", None) or "rich")
-            holder.add_typer(application, name=self.name)
+            holder.add_typer(application, name=self.name, **self.options)
             # A group of none is no click group: one command keeps it one.
             holder.command("-")(lambda: None)
             loaded = typer.main.get_group(holder).commands[self.name]
@@ -399,10 +403,15 @@ def add_lazy_typer(cli: typer.Typer, target: str, *, name: str, help: str, **kwa
     A host lists every installed plugin's group at each ``--help``; a plugin
     whose commands import a framework would otherwise make every command line
     wait for it. The other keywords are ``add_typer``'s (``hidden``,
-    ``rich_help_panel``…). An application that cannot be imported fails the
+    ``rich_help_panel``, ``context_settings``, ``callback``…): they apply to the
+    listing and to the group the application is loaded as. An application that cannot be imported fails the
     command that reaches it, not the listing.
     """
-    group_class = type(f"LazyTyperGroup[{target}]", (LazyTyperGroup,), {"target": target, "__module__": __name__})
+    group_class = type(
+        f"LazyTyperGroup[{target}]",
+        (LazyTyperGroup,),
+        {"target": target, "options": dict(kwargs), "__module__": __name__},
+    )
     cli.add_typer(typer.Typer(), name=name, help=help, cls=group_class, **kwargs)
 
 
