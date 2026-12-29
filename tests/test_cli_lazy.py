@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import textwrap
@@ -21,6 +22,11 @@ from reactor.cli import Typer, add_lazy_typer, extend
 runner = CliRunner()
 
 LINE = "Say hello, and count."
+
+
+def plain(text: str) -> str:
+    """The text a terminal shows: no colours (CI forces them on)."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 @pytest.fixture()
@@ -76,8 +82,8 @@ def test_the_listing_imports_nothing(lazy_module):
     result = runner.invoke(_host(lazy_module), ["--help"])
 
     assert result.exit_code == 0, result.output
-    assert "hello-group" in result.output
-    assert LINE in result.output
+    assert "hello-group" in plain(result.output)
+    assert LINE in plain(result.output)
     assert lazy_module not in sys.modules
 
 
@@ -91,12 +97,13 @@ def test_a_command_runs_with_its_options(lazy_module):
 
 def test_the_group_help_is_the_application_s(lazy_module):
     result = runner.invoke(_host(lazy_module), ["hello-group", "--help"])
+    output = plain(result.output)
 
-    assert result.exit_code == 0, result.output
-    assert "The long help of the group." in result.output
-    assert "Usage: host hello-group" in result.output
+    assert result.exit_code == 0, output
+    assert "The long help of the group." in output
+    assert "Usage: host hello-group" in output
     # Alphabetical, as every reactor group: count before hello.
-    assert result.output.index("count") < result.output.index("hello ")
+    assert output.index("│ count") < output.index("│ hello")
 
 
 def test_a_plugin_registers_it_through_the_platform(lazy_module):
@@ -113,7 +120,7 @@ def test_a_plugin_registers_it_through_the_platform(lazy_module):
         """The host's own command."""
 
     assert extend(host, platform) == ["hello"]
-    assert LINE in runner.invoke(host, ["--help"]).output
+    assert LINE in plain(runner.invoke(host, ["--help"]).output)
     assert lazy_module not in sys.modules
     assert runner.invoke(host, ["hello-group", "hello", "Grace"]).output == "hello Grace\n"
 
