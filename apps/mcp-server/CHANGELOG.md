@@ -8,7 +8,7 @@
 
 What changed in `reactor_mcp_server`, newest first.
 
-## 1.5.16
+## 1.5.17
 
 ### A short call of an optional tool answers inline
 
@@ -28,6 +28,8 @@ What changed in `reactor_mcp_server`, newest first.
   that carries a `task` object answers a task.
 - A server whose clients must always be answered a task sets
   `TaskSettings(inline_seconds=0)`.
+
+## 1.5.16
 
 ### A new message of a status that stays is told
 
