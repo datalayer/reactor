@@ -113,5 +113,6 @@ code at all runs the module instead — see [Serving](/mcp-server/serving).
 - [The host](/mcp-server/host) — building a server, and what a deployment decides.
 - [Serving](/mcp-server/serving) — over HTTP, with one endpoint and many servers.
 - [OAuth](/mcp-server/oauth) — a protected resource: tokens verified, scopes per tool, the challenge.
+- [MCP Extensions](/mcp-server/protocol-extensions) — tasks, events, skills, pages and the server card, each a reactor extension a host loads.
 - [Writing an extension](/mcp-server/writing-an-extension) — start to published.
 - [Example toolsets](/mcp-server/example-toolsets) — `math` and `geo`, in one installable example.

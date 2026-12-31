@@ -4,7 +4,7 @@
 
 """The contribution points an MCP server reads, and the events that fill them.
 
-Seven points and one event convention. Everything an extension offers goes
+Nine points and two event conventions. Everything an extension offers goes
 through these, so a host — and a person looking at the plugin graph — can see
 what a server is made of before anything runs.
 
@@ -13,7 +13,7 @@ what a server is made of before anything runs.
 
 from __future__ import annotations
 
-from reactor import define_contribution_point
+from reactor import define_contribution_point, on_contribution_point
 
 #: The tools. Contributions are :class:`~reactor_mcp_server.tools.ToolSpec`,
 #: each contributed under its own name so another extension can extend it by
@@ -50,8 +50,31 @@ TOKEN_VERIFIERS = define_contribution_point("mcp.auth.verifiers")
 #: own. A request none of them admits gets the ``401`` challenge.
 ADMISSIONS = define_contribution_point("mcp.auth.admissions")
 
+#: What a server speaks beyond the core protocol: tasks, events, skills,
+#: apps. Contributions are :class:`~reactor_mcp_server.protocol.ProtocolExtension`
+#: (or the MCP SDK's own ``Extension``, served as it is). The host reads the
+#: point when it builds a server, so **every** server it builds — per tenant,
+#: per toolset selection — carries them, and what the host advertises
+#: (``server/discover``, ``initialize``, the server card) is read from here.
+PROTOCOL_EXTENSIONS = define_contribution_point("mcp.protocol.extensions")
+
+#: HTTP routes beside the MCP endpoint: callables taking the host and the
+#: path the endpoint is served at, answering Starlette routes. Read once, when
+#: the application is made (:func:`~reactor_mcp_server.app.create_mcp_app`).
+ROUTES = define_contribution_point("mcp.http.routes")
+
 #: The entry-point group MCP extensions are discovered on.
 ENTRY_POINT_GROUP = "reactor.mcp.extensions"
+
+
+def on_protocol() -> str:
+    """The activation event of a plugin that serves a protocol extension.
+
+    Fired when a host reads what it speaks — the first server it builds, the
+    first time it is asked to describe itself — so the plugin, its store and
+    its points cost nothing in a process that never serves.
+    """
+    return on_contribution_point(PROTOCOL_EXTENSIONS.id)
 
 
 def on_toolset(name: str) -> str:

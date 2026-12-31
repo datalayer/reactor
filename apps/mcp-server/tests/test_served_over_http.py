@@ -244,7 +244,7 @@ class TestTheDeploymentDecidesHowAServerIsMade:
         host = build_host(
             [Notebooks()],
             name="tests",
-            server_factory=lambda name, instructions: SaysHowItWasBuilt(
+            server_factory=lambda name, instructions, extensions: SaysHowItWasBuilt(
                 name=name, instructions=instructions
             ),
         )
@@ -256,7 +256,7 @@ class TestTheDeploymentDecidesHowAServerIsMade:
         host = build_host(
             [Notebooks()],
             name="tests",
-            server_factory=lambda name, instructions: SaysHowItWasBuilt(
+            server_factory=lambda name, instructions, extensions: SaysHowItWasBuilt(
                 name=name, instructions=instructions
             ),
         )
@@ -274,7 +274,7 @@ class TestTheDeploymentDecidesHowAServerIsMade:
         host = build_host(
             [Notebooks()],
             name="tests",
-            server_factory=lambda name, instructions: SaysHowItWasBuilt(
+            server_factory=lambda name, instructions, extensions: SaysHowItWasBuilt(
                 name=name, instructions=instructions
             ),
         )

@@ -50,7 +50,7 @@ sequenceDiagram
   Host->>Platform: fire onToolset:<name> for each name
   Platform-->>Host: contributions (tools, toolsets, resources, prompts)
   Host->>Host: active toolsets, then resolve each tool's extensions
-  Host->>Server: server_factory(name, instructions)
+  Host->>Server: server_factory(name, instructions, extensions)
   Host->>Server: put_on_server(specs)
   Host->>Server: resources, prompts
   Host->>Server: on_server(server) for each extension
@@ -75,8 +75,8 @@ one carrying CORS, an authentication middleware, the token verifier an
 operator configured — says so:
 
 ```python
-def make_server(name, instructions):
-    server = MyServerWithCORS(name=name, instructions=instructions)
+def make_server(name, instructions, extensions):
+    server = MyServerWithCORS(name=name, instructions=instructions, extensions=extensions)
     server._token_verifier = verifier
     return server
 
@@ -89,6 +89,11 @@ contributed ([OAuth](/mcp-server/oauth)), and the router verifies the bearer
 of every request before any built server sees it. With OAuth on, CORS belongs
 to `create_mcp_app(host, cors=...)` rather than to the servers, so that a
 browser's preflight is answered before the guard.
+
+The `extensions` it is given are the MCP extensions the host loaded
+([MCP Extensions](/mcp-server/protocol-extensions)), as the SDK takes them:
+they are fixed when a server is constructed, so the factory passes them on,
+and a factory that drops them is refused.
 
 The `instructions` it is given are the host's own followed by those of every
 active toolset (`host.instructions_for(active)`), so a server built for

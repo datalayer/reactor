@@ -141,8 +141,8 @@ publish-npm: clean build ## publish the reactor, and any plugin package not mark
 frontend:
 	$(NPM) run example:dev
 
-decks: ## serve the Reactor overview deck
-	datalayer decks serve ./decks/about-reactor.yaml
+decks: ## the Reactor overview deck
+	datalayer decks server ./decks/about-reactor.yaml
 
 # The target was `deck` first, and `decks` is what the directory, the CLI
 # subcommand and everyone's fingers say. Both work.

@@ -24,6 +24,7 @@ from .commands import (
     CommandRegistry,
     PluginCommands,
 )
+from .executor import SandboxExecutor
 from .extensions import (
     EXTENSION_ENTRY_POINT_GROUP,
     FrontendExtension,
@@ -31,7 +32,6 @@ from .extensions import (
 )
 from .hooks import ReactorHookSpecs
 from .marketplace import MarketplaceEntry, PluginMarketplace
-from .sandbox import SandboxExecutor
 from .types import (
     ON_STARTUP,
     ExtensionManifest,
