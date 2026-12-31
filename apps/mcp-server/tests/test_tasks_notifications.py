@@ -20,6 +20,7 @@ $ pytest tests/test_tasks_notifications.py -v
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -135,7 +136,9 @@ def made(
     settings: TaskSettings | None = None, *more: Any, **options: Any
 ) -> tuple[Any, Work, TasksProtocol]:
     work = Work()
-    extension = tasks.extension(settings or TaskSettings(cancel_grace_seconds=0.2), **options)
+    # No inline window: a call of an optional tool is a task at once, to follow.
+    settings = replace(settings or TaskSettings(cancel_grace_seconds=0.2), inline_seconds=0)
+    extension = tasks.extension(settings, **options)
     protocol = extension.plugins[0][1].protocol
     return build_host([work, *more, extension]).build().server, work, protocol
 

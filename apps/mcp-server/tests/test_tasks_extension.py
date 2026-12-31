@@ -58,6 +58,8 @@ from reactor_mcp_server.extensions.tasks import (
 )
 
 DECLARES = [TASKS_EXTENSION]
+#: No inline window: every call of an optional tool is a task at once.
+AT_ONCE = TaskSettings(inline_seconds=0)
 RESOURCE = ProtectedResource(
     resource="https://mcp.example.com/mcp",
     authorization_servers=("https://auth.example.com",),
@@ -70,6 +72,8 @@ class Work(McpExtension):
 
     def __init__(self) -> None:
         self.gate = asyncio.Event()
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
         self.stopped: list[str] = []
         self.calls = 0
 
@@ -126,6 +130,20 @@ class Work(McpExtension):
         return "all lines"
 
     @tool(task="optional")
+    async def wait(self) -> str:
+        """Waits, and says when it was cancelled."""
+        task = current_task()
+        if task is not None:
+            task.on_cancel(lambda: self.stopped.append("wait"))
+        self.started.set()
+        try:
+            await self.gate.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        return "waited"
+
+    @tool(task="optional")
     async def early(self) -> str:
         """Says its ending before it returns."""
         task = current_task()
@@ -148,8 +166,30 @@ def work() -> Work:
 
 @pytest.fixture
 def server(work: Work) -> Any:
-    settings = TaskSettings(result_wait_seconds=0.2, cancel_grace_seconds=0.2, list_page=2)
+    # No inline window: every call of an optional tool is a task at once.
+    settings = TaskSettings(
+        result_wait_seconds=0.2, cancel_grace_seconds=0.2, list_page=2, inline_seconds=0
+    )
     return build_host([work, tasks.extension(settings)]).build().server
+
+
+def windowed(work: Work, seconds: float, **more: Any) -> tuple[Any, MemoryTaskStore]:
+    """A server whose optional tools answer inline within `seconds`, and
+    where its tasks are kept."""
+    store = MemoryTaskStore(**more)
+
+    class Kept(McpExtension):
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(name="kept", version="1.0.0")
+
+        def toolsets(self):
+            return ()
+
+        def contributions(self):
+            return [(TASK_STORES, store)]
+
+    settings = TaskSettings(cancel_grace_seconds=0.2, inline_seconds=seconds)
+    return build_host([work, Kept(), tasks.extension(settings)]).build().server, store
 
 
 async def ended(session: Any, task_id: str) -> dict[str, Any]:
@@ -276,6 +316,154 @@ class TestTheExtension:
         async with connected(server, MODERN, DECLARES) as session:
             assert (await refused(session, "tasks/list", {})).code == METHOD_NOT_FOUND
             assert (await refused(session, "tasks/result", {"taskId": "x"})).code == METHOD_NOT_FOUND
+
+
+class TestAShortCallAnswersInline:
+    """The server decides call by call: a call of an optional tool that ends
+    within the bound is the plain call, and no task was ever made."""
+
+    async def test_a_quick_call_is_the_plain_result_and_no_task_is_kept(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, store = windowed(work, 5)
+        work.gate.set()
+        async with connected(server, MODERN, DECLARES) as session:
+            answered = await session.call("crunch", {"n": 2})
+        assert answered["resultType"] == "complete"
+        assert text_of(answered) == "crunched 2"
+        assert "taskId" not in answered
+        assert work.calls == 1
+        assert store._tasks == {}  # noqa: SLF001
+        assert await store.list(Principal(subject="ada", client_id="tests"), limit=10) == []
+
+    async def test_a_quick_call_that_fails_is_the_plain_failure(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, store = windowed(work, 5)
+        async with connected(server, MODERN, DECLARES) as session:
+            answered = await session.call("breaks")
+        assert answered["resultType"] == "complete"
+        assert answered["isError"] is True and "taskId" not in answered
+        assert store._tasks == {}  # noqa: SLF001
+
+    async def test_what_a_quick_handler_says_of_its_task_makes_none(
+        self, work: Work, caller: Caller
+    ) -> None:
+        # `cell` says a message and a partial result, and how to stop it.
+        server, store = windowed(work, 5)
+        work.gate.set()
+        async with connected(server, MODERN, DECLARES) as session:
+            answered = await session.call("cell")
+        assert text_of(answered) == "all lines"
+        assert store._tasks == {} and work.stopped == []  # noqa: SLF001
+
+    async def test_a_slow_call_becomes_a_task_of_the_one_execution(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, store = windowed(work, 0.05)
+        async with connected(server, MODERN, DECLARES) as session:
+            created = await session.call("crunch", {"n": 3})
+            assert created["resultType"] == "task"
+            assert created["status"] == "working" and "content" not in created
+            assert list(store._tasks) == [created["taskId"]]  # noqa: SLF001
+            work.gate.set()
+            done = await ended(session, created["taskId"])
+        assert done["status"] == "completed"
+        assert text_of(done["result"]) == "crunched 3"
+        # The call that was waited for is the task's: it ran once.
+        assert work.calls == 1
+
+    async def test_what_was_said_in_the_window_is_the_tasks(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, _ = windowed(work, 0.05)
+        async with connected(server, MODERN, DECLARES) as session:
+            created = await session.call("cell")
+            task_id = created["taskId"]
+            assert created["statusMessage"] == "printing"
+            await session.request("tasks/cancel", {"taskId": task_id})
+            done = await session.request("tasks/get", {"taskId": task_id})
+        # Stopped as a task is, and what it printed in the window is kept.
+        assert work.stopped == [task_id]
+        assert done["status"] == "cancelled"
+        assert text_of(done["result"]) == "line 1"
+
+    async def test_a_tool_that_is_only_a_task_is_one_at_once(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, store = windowed(work, 5)
+        async with connected(server, MODERN, DECLARES) as session:
+            created = await session.call("train")
+            assert created["resultType"] == "task"
+            assert list(store._tasks) == [created["taskId"]]  # noqa: SLF001
+            done = await ended(session, created["taskId"])
+        assert text_of(done["result"]) == "trained"
+
+    async def test_a_handler_that_asks_for_input_is_a_task_at_once(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, _ = windowed(work, 5)
+        async with connected(server, MODERN, DECLARES) as session:
+            created = await asyncio.wait_for(session.call("approve"), 2)
+            assert created["resultType"] == "task"
+            assert created["status"] == "input_required"
+            caller.is_("grace")
+            await session.request(
+                "tasks/update",
+                {"taskId": created["taskId"], "inputResponses": {"ok": {"action": "accept"}}},
+            )
+            caller.is_("ada", "work:run")
+            done = await ended(session, created["taskId"])
+        assert text_of(done["result"]) == "answered accept"
+
+    async def test_an_ending_said_early_is_a_task(self, work: Work, caller: Caller) -> None:
+        server, _ = windowed(work, 5)
+        async with connected(server, MODERN, DECLARES) as session:
+            created = await session.call("early")
+            assert created["resultType"] == "task"
+            done = await ended(session, created["taskId"])
+        assert text_of(done["result"]) == "said early"
+
+    async def test_a_call_with_an_idempotency_key_is_a_task_at_once(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, _ = windowed(work, 5)
+        meta = {"_meta": {IDEMPOTENCY_KEY_META: "k1"}}
+        async with connected(server, MODERN, DECLARES) as session:
+            first = await asyncio.wait_for(session.call("crunch", {"n": 1}, **meta), 2)
+            again = await session.call("crunch", {"n": 1}, **meta)
+        assert first["resultType"] == "task" and again["taskId"] == first["taskId"]
+        assert work.calls == 1
+
+    async def test_a_call_cancelled_in_the_window_stops_and_leaves_no_task(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, store = windowed(work, 5)
+        async with connected(server, MODERN, DECLARES) as session:
+            asking = session.open("tools/call", {"name": "wait", "arguments": {}})
+            await asyncio.wait_for(work.started.wait(), 2)
+            asking.cancel()
+            await asyncio.wait_for(work.cancelled.wait(), 2)
+        # Stopped as its handler said how, and no task was ever made.
+        assert work.stopped == ["wait"]
+        assert store._tasks == {}  # noqa: SLF001
+
+    async def test_a_task_that_cannot_be_kept_stops_the_call(
+        self, work: Work, caller: Caller
+    ) -> None:
+        server, store = windowed(work, 0.05, max_per_owner=1)
+        async with connected(server, MODERN, DECLARES) as session:
+            first = await session.call("crunch")
+            assert first["resultType"] == "task"
+            error = await refused(session, "tools/call", {"name": "wait", "arguments": {}})
+            assert error.code == INVALID_PARAMS and "tasks are running" in error.message
+            await asyncio.wait_for(work.cancelled.wait(), 2)
+        assert work.stopped == ["wait"]
+        assert list(store._tasks) == [first["taskId"]]  # noqa: SLF001
+
+    def test_the_bound_is_never_negative(self) -> None:
+        with pytest.raises(ValueError, match="inline_seconds"):
+            TaskSettings(inline_seconds=-1)
 
 
 class TestAClientThatDeclaredNothing:
@@ -434,7 +622,7 @@ class TestATaskBelongsToWhoeverCreatedIt:
         assert text_of(done["result"]) == "crunched 1"
 
     async def test_another_tenant_is_another_principal(self, work: Work, caller: Caller) -> None:
-        host = build_host([work, tasks.extension()])
+        host = build_host([work, tasks.extension(AT_ONCE)])
         async with connected(host.build(tenant_id="acme").server, MODERN, DECLARES) as session:
             created = await session.call("crunch")
         async with connected(host.build(tenant_id="globex").server, MODERN, DECLARES) as other:
@@ -448,7 +636,7 @@ class TestOverHttpWithoutASession:
 
     def test_a_task_is_its_callers_from_one_request_to_the_next(self, work: Work) -> None:
         host = build_host(
-            [work, tasks.extension(), OAuthExtension(RESOURCE, verifier=verifier)], name="tests"
+            [work, tasks.extension(AT_ONCE), OAuthExtension(RESOURCE, verifier=verifier)], name="tests"
         )
         ada, mallory = "ada|work:run", "mallory|work:run"
         with TestClient(create_mcp_app(host), base_url="http://127.0.0.1:8000") as client:
@@ -516,7 +704,7 @@ class TestWhereTasksAreKept:
             def contributions(self):
                 return [(TASK_STORES, Kept())]
 
-        server = build_host([work, Elsewhere(), tasks.extension()]).build().server
+        server = build_host([work, Elsewhere(), tasks.extension(AT_ONCE)]).build().server
         async with connected(server, MODERN, DECLARES) as session:
             await session.call("crunch")
         assert Kept.created == ["crunch"]

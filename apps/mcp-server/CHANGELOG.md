@@ -8,6 +8,27 @@
 
 What changed in `reactor_mcp_server`, newest first.
 
+## 1.5.17
+
+### A short call of an optional tool answers inline
+
+- To a client that declared the tasks extension (revision 2026-07-28), a
+  call of a `task="optional"` tool is started and, when it ends within
+  `TaskSettings.inline_seconds` (5 seconds by default), answers the plain
+  result: no task is created and none is visible. Before, every such call
+  answered a task, however short.
+- A call still running at the bound answers a task whose work is the call
+  already running: nothing restarts, and what the handler said in the
+  meantime (`Task.status`, `Task.partial`, `Task.bind`, `Task.on_cancel`) is
+  the task's. A request cancelled before the bound stops the call.
+- A task at once, as before: a `task="required"` tool, a call carrying an
+  idempotency key, a handler that asks for input (`Task.require_input`) or
+  ends early (`Task.complete`, `Task.fail`), and every call when the server
+  sets `inline_seconds=0`. Specification 2025-11-25 is unchanged: a call
+  that carries a `task` object answers a task.
+- A server whose clients must always be answered a task sets
+  `TaskSettings(inline_seconds=0)`.
+
 ## 1.5.16
 
 ### A new message of a status that stays is told

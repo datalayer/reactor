@@ -102,6 +102,17 @@ contributes its own `TaskStore` at `TASK_STORES`. A retried call carrying the
 same `_meta["io.datalayer/idempotency-key"]` is answered with the task it
 already made.
 
+**A short call answers inline.** To a client that declared the extension, a
+call of a `task="optional"` tool that ends within
+`TaskSettings.inline_seconds` (5 seconds unless the server says otherwise)
+answers the plain result: no task is created. A call still running at the
+bound answers a task, and the work it started goes on as that task — nothing
+runs twice. A `task="required"` tool, a call carrying an idempotency key, and
+a handler that asks for input or ends its task early are tasks at once.
+`tasks.extension(TaskSettings(inline_seconds=0))` makes every call of an
+optional tool a task at once. Specification 2025-11-25 has no such window: a
+call that carries a `task` object is answered a task.
+
 **A change of status is told to who follows the task**, beside the polling
 that answers the same. In the extension's shape the creator opens a
 `subscriptions/listen` stream that names its tasks and is sent the whole
