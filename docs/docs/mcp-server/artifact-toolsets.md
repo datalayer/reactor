@@ -101,10 +101,11 @@ writes.
 
 A kind may show its artifact in the conversation, on a host of
 [MCP Apps](/mcp-server/protocol-extensions) (the stable revision,
-2026-01-26). Documents, decks and spreadsheets do, each with one more tool.
+2026-01-26). Documents, decks, spreadsheets and boards do, each with one more
+tool.
 
 - **The tool.** `<kind>_show`, a read: `deck_show`, `document_show`,
-  `spreadsheet_show`. It is not `<kind>_read`, whose result is
+  `spreadsheet_show`, `board_show`. It is not `<kind>_read`, whose result is
   written for a model: the result of `<kind>_show` is written for a page.
   `content` is one sentence (the model learns what was shown, not the
   artifact a second time) and `structuredContent` is what the page draws,
