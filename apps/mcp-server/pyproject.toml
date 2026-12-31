@@ -12,13 +12,12 @@ version = "1.5.14"
 description = "An extensible MCP server built on Reactor: tools are contributions, and a contribution can be extended"
 readme = "README.md"
 license = { text = "BSD-3-Clause" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Datalayer", email = "support@datalayer.io" }]
 keywords = ["mcp", "reactor", "plugins", "tools", "oauth"]
 classifiers = [
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

@@ -89,6 +89,8 @@ activate, so a client can be told which name to put in its URL.
 
 ## Running it
 
+Python 3.11 or later, as the MCP SDK it is built on (`mcp>=2.4.1`) requires.
+
 ```bash
 pip install reactor_mcp_server
 reactor-mcp-server --port 4040
