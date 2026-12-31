@@ -36,6 +36,14 @@ task" — the answer for one that never existed.
 **A failure is a failed task, not an empty one**, and **an expired task is
 gone, not empty**.
 
+**A change of status is told to who follows it, and nobody waits for that.**
+In the extension's shape the creator follows its tasks on a
+``subscriptions/listen`` stream (``notifications.taskIds``) and is sent
+``notifications/tasks`` with the whole task, as ``tasks/get`` would answer
+it; in specification 2025-11-25 the connection that created the task is sent
+``notifications/tasks/status``. Polling answers the same either way: a
+notification is an addition, never the only way to know.
+
 **Nothing is bound to a connection.** The record is found by its id and its
 principal; the work runs in this process, and its record lives in a
 :class:`TaskStore` a server may put elsewhere
@@ -53,27 +61,33 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence
 
+from mcp import Method
 from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import MCPServer, require_client_extension
 from mcp.shared.exceptions import MCPError
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp.types import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
+    INVALID_REQUEST,
     METHOD_NOT_FOUND,
     CancelTaskRequestParams,
     GetTaskPayloadRequestParams,
     GetTaskRequestParams,
     PaginatedRequestParams,
     RequestParams,
+    TaskStatusNotification,
 )
 from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel
 from reactor import ExtensionManifest, PluginManifest, ReactorExtension, define_contribution_point
 
+from reactor_mcp_server.bus import Bus, MemoryBus
 from reactor_mcp_server.extension import McpExtension
 from reactor_mcp_server.oauth import current_access_token
 from reactor_mcp_server.points import on_protocol
@@ -94,6 +108,22 @@ TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 #: Nothing contributed keeps them in this process (:class:`MemoryTaskStore`).
 TASK_STORES = define_contribution_point("mcp.tasks.stores")
 
+#: What carries a change of status to the streams of every replica: one
+#: :class:`~reactor_mcp_server.bus.Bus`. Nothing contributed reaches the
+#: streams of this process (:class:`~reactor_mcp_server.bus.MemoryBus`).
+TASK_BUSES = define_contribution_point("mcp.tasks.buses")
+
+#: Who else decides whether a caller holds a task: callables taking the
+#: :class:`TaskRecord` and answering whether the caller of this request may
+#: see it — a token narrowed to fewer scopes than the task's, a deployment's
+#: own rule. Asked after the owner and the tool's scopes, on every ``tasks/*``
+#: call and for every notification; a task one of them refuses does not exist
+#: for that caller.
+TASK_GUARDS = define_contribution_point("mcp.tasks.guards")
+
+#: The limit a caller reached (the Events extension's general-purpose code).
+RESOURCE_EXHAUSTED = -32025
+
 #: The statuses from which nothing more happens.
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
@@ -105,6 +135,10 @@ RELATED_TASK_META = "io.modelcontextprotocol/related-task"
 
 _MODERN = frozenset(MODERN_PROTOCOL_VERSIONS)
 _HANDSHAKE = frozenset(HANDSHAKE_PROTOCOL_VERSIONS)
+
+# What a ``subscriptions/listen`` stream that follows tasks sends.
+_ACKNOWLEDGED: Method[Any, None] = Method("notifications/subscriptions/acknowledged", dict)
+_TASK_NOTIFICATION: Method[Any, None] = Method("notifications/tasks", dict)
 
 
 def _now() -> str:
@@ -148,6 +182,9 @@ class TaskRecord:
     partial: Optional[dict[str, Any]] = None
     #: Monotonic seconds at the end of the work, for expiry.
     finished_at: Optional[float] = None
+    #: The record of the server's own this task stands for (:meth:`Task.bind`):
+    #: a message, a job, a run. Empty: none.
+    external_id: str = ""
 
     @property
     def is_terminal(self) -> bool:
@@ -323,6 +360,50 @@ class Task:
         self._ending: Optional[dict[str, Any]] = None
         self._work: Optional[asyncio.Future[Any]] = None
         self._cooperates = False
+        #: The record of the server's own this task was bound to.
+        self.external_id = record.external_id
+        # Specification 2025-11-25: the connection that created the task,
+        # what it is still to be told, and the one task that tells it.
+        self._session: Any = None
+        self._untold: deque[dict[str, Any]] = deque(maxlen=8)
+        self._teller: Optional[asyncio.Future[Any]] = None
+        self._send_timeout = 30.0
+
+    # -- an external record ---------------------------------------------------
+
+    async def bind(self, external_id: str) -> None:
+        """Say which record of the server's own this task stands for — the
+        message it delivers, the job it runs — so the two are found from one
+        another. Kept on the record (``external_id``), where the server's
+        :class:`TaskStore` reads it."""
+        self.external_id = external_id
+        await self._store.update(self.task_id, external_id=external_id)
+
+    # -- telling the connection that created it (2025-11-25) ------------------
+
+    def _tell(self, task: dict[str, Any]) -> None:
+        """Queue one ``notifications/tasks/status``. Never waits: whoever
+        changed the status goes on, and one task of its own sends in order."""
+        if self._session is None:
+            return
+        self._untold.append(task)
+        if self._teller is None or self._teller.done():
+            self._teller = asyncio.ensure_future(self._telling())
+
+    async def _telling(self) -> None:
+        while self._untold and self._session is not None:
+            task = self._untold.popleft()
+            try:
+                async with asyncio.timeout(self._send_timeout):
+                    await self._session.send_notification(
+                        TaskStatusNotification.model_validate(
+                            {"method": "notifications/tasks/status", "params": task}
+                        )
+                    )
+            except Exception:  # noqa: BLE001 - a client that is gone is told no more
+                logger.debug("Task %s: its creator is told no more", self.task_id, exc_info=True)
+                self._session = None
+                self._untold.clear()
 
     # -- cancellation ---------------------------------------------------------
 
@@ -493,6 +574,15 @@ class TaskSettings:
     cancel_grace_seconds: float = 2.0
     #: How many tasks one page of ``tasks/list`` carries.
     list_page: int = 50
+    #: Whether a change of status is told (``notifications/tasks`` on a
+    #: listen stream, ``notifications/tasks/status`` to a 2025-11-25 creator).
+    notifications: bool = True
+    #: The tasks one ``subscriptions/listen`` stream follows at most.
+    max_listened_tasks: int = 64
+    #: The listen streams following tasks one principal holds open at most.
+    max_listens_per_principal: int = 16
+    #: The longest one write to a client may take; past it the stream ends.
+    send_timeout_seconds: float = 30.0
 
     def ttl(self, asked: Any) -> int:
         try:
@@ -509,11 +599,120 @@ class TasksProtocol(ProtocolExtension):
     identifier = TASKS_EXTENSION
     tool_fields = frozenset({"task"})
 
-    def __init__(self, settings: Optional[TaskSettings] = None) -> None:
+    def __init__(self, settings: Optional[TaskSettings] = None, bus: Optional[Bus] = None) -> None:
         self.settings = settings or TaskSettings()
         self._memory: Optional[MemoryTaskStore] = None
         #: The handles of the tasks whose work runs in this process.
         self.running: dict[str, Task] = {}
+        self._bus: Optional[Bus] = None
+        self._leave: Optional[Callable[[], None]] = None
+        #: The listen streams of this process, by the task they follow.
+        self._followers: dict[str, dict[int, _Following]] = {}
+        self._listens: dict[str, int] = {}
+        # The status last told of each task still going, and the tasks whose
+        # end was told (the last of them: an end is told once).
+        self._last: dict[str, str] = {}
+        self._ended: deque[str] = deque()
+        self._ended_ids: set[str] = set()
+        if bus is not None:
+            self._listen_to(bus)
+
+    # -- telling a change of status -------------------------------------------
+
+    @property
+    def bus(self) -> Bus:
+        """What carries a change of status to the streams: the bus
+        contributed, the one given, or this process's own."""
+        if self._bus is None:
+            self._listen_to(MemoryBus())
+        assert self._bus is not None
+        return self._bus
+
+    def _listen_to(self, bus: Bus) -> None:
+        if bus is self._bus:
+            return
+        if self._leave is not None:
+            self._leave()
+        self._bus = bus
+        self._leave = bus.subscribe(self._heard)
+
+    def close(self) -> None:
+        """Leave the bus."""
+        if self._leave is not None:
+            self._leave()
+            self._leave = None
+
+    def told(self, record: TaskRecord) -> None:
+        """A task changed status: tell who follows it. Never waits.
+
+        Called by the extension for every change it makes; a server whose
+        tasks change elsewhere (a store that reads their state from records
+        of its own) calls it with the record as it now is. The same status
+        twice is told once.
+        """
+        if not self.settings.notifications:
+            return
+        task_id = record.task_id
+        if record.is_terminal:
+            if task_id in self._ended_ids:
+                return
+            self._last.pop(task_id, None)
+            self._ended.append(task_id)
+            self._ended_ids.add(task_id)
+            if len(self._ended) > 4096:
+                self._ended_ids.discard(self._ended.popleft())
+        elif self._last.get(task_id) == record.status:
+            return
+        else:
+            self._last[task_id] = record.status
+        told = replace(record)
+        running = self.running.get(task_id)
+        if running is not None:
+            running._tell(_task_2025(told, self.settings))  # noqa: SLF001
+        self.bus.publish(told)
+
+    def _heard(self, message: Any) -> None:
+        """What the bus calls: O(streams following that task), nothing waited."""
+        if isinstance(message, TaskRecord):
+            followers = self._followers.get(message.task_id)
+            if followers:
+                for following in followers.values():
+                    following.offer(message)
+
+    def _follow(self, principal: Principal, task_ids: Sequence[str]) -> "_Following":
+        held = self._listens.get(principal.key, 0)
+        if held >= self.settings.max_listens_per_principal:
+            raise MCPError(
+                code=RESOURCE_EXHAUSTED,
+                message=f"{held} streams follow tasks for this caller: close one, or ask with tasks/get",
+                data={"limit": "subscriptions", "max": self.settings.max_listens_per_principal},
+            )
+        # The bus is listened to before the first stream is.
+        _ = self.bus
+        following = _Following(principal, task_ids)
+        for task_id in following.ids:
+            self._followers.setdefault(task_id, {})[id(following)] = following
+        self._listens[principal.key] = held + 1
+        return following
+
+    def _unfollow(self, following: "_Following") -> None:
+        for task_id in following.registered:
+            followers = self._followers.get(task_id)
+            if followers is not None:
+                followers.pop(id(following), None)
+                if not followers:
+                    del self._followers[task_id]
+        held = self._listens.get(following.principal.key, 0) - 1
+        if held > 0:
+            self._listens[following.principal.key] = held
+        else:
+            self._listens.pop(following.principal.key, None)
+
+    # -- what a built server is given -----------------------------------------
+
+    def guards(self, build: ProtocolBuild) -> tuple[Callable[[TaskRecord], bool], ...]:
+        """Who else decides whether a caller holds a task (:data:`TASK_GUARDS`)."""
+        return tuple(build.values(TASK_GUARDS))
 
     def store(self, build: ProtocolBuild) -> TaskStore:
         """The store a server's plugin contributed, or this process's own."""
@@ -529,13 +728,20 @@ class TasksProtocol(ProtocolExtension):
     def extension(self, build: ProtocolBuild) -> Extension:
         modes = {spec.name: spec.task for spec in build.tools if spec.task}
         scopes = build.host._scopes(build.tools, build.tenant_id) if modes else {}  # noqa: SLF001
-        return _Tasks(self, self.store(build), modes, scopes, build.tenant_id)
+        buses = build.values(TASK_BUSES)
+        if len(buses) > 1:
+            raise ValueError(f"{len(buses)} task buses were contributed: a host keeps one")
+        if buses:
+            self._listen_to(buses[0])
+        # Refused here, when the server is built, as two stores always were.
+        self.store(build)
+        return TasksExtension(self, None, modes, scopes, build.tenant_id, build=build)
 
     def on_server(
         self, server: MCPServer, build: ProtocolBuild, extension: Optional[Extension]
     ) -> None:
-        if isinstance(extension, _Tasks):
-            server.middleware.append(extension.handshake_era)
+        if isinstance(extension, TasksExtension):
+            server.middleware.append(extension.middleware)
 
     def capabilities(self, build: ProtocolBuild) -> Mapping[str, Any]:
         return {"tasks": _TASKS_2025}
@@ -545,27 +751,124 @@ class TasksProtocol(ProtocolExtension):
 _TASKS_2025: dict[str, Any] = {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}
 
 
-class _Tasks(Extension):
+def _task_2025(record: TaskRecord, settings: TaskSettings) -> dict[str, Any]:
+    """A task as specification 2025-11-25 writes it."""
+    task: dict[str, Any] = {
+        "taskId": record.task_id,
+        "status": record.status,
+        "createdAt": record.created_at,
+        "lastUpdatedAt": record.last_updated_at,
+        "ttl": record.ttl_ms,
+    }
+    if record.status_message:
+        task["statusMessage"] = record.status_message
+    if not record.is_terminal:
+        task["pollInterval"] = settings.poll_interval_ms
+    return task
+
+
+class _Following:
+    """One ``subscriptions/listen`` stream that follows tasks. It holds the
+    latest state of each task not sent yet, and nothing more."""
+
+    def __init__(self, principal: Principal, task_ids: Sequence[str]) -> None:
+        self.principal = principal
+        #: What the index of the protocol holds this stream under.
+        self.registered = tuple(task_ids)
+        #: The tasks its caller may follow: narrowed once they were read.
+        self.ids = set(task_ids)
+        self.pending: dict[str, TaskRecord] = {}
+        self.wake = asyncio.Event()
+
+    def offer(self, record: TaskRecord) -> None:
+        if record.task_id in self.ids:
+            self.pending[record.task_id] = record
+            self.wake.set()
+
+
+class _Told:
+    """The store of an extension, with every change of status told."""
+
+    def __init__(self, extension: "TasksExtension") -> None:
+        self._extension = extension
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._extension.store, name)
+
+    async def update(self, task_id: str, **changes: Any) -> Optional[TaskRecord]:
+        record = await self._extension.store.update(task_id, **changes)
+        # Told when the status asked is the status kept: the first ending is
+        # the ending, and a later one changes nothing a client reads.
+        if record is not None and changes.get("status") == record.status:
+            self._extension._protocol.told(record)  # noqa: SLF001
+        return record
+
+
+class TasksExtension(Extension):
     """The SDK extension of one built server: ``tasks/*`` and the interception
     of ``tools/call``. Which tools are tasks and which scopes they require
-    were decided when the server was built."""
+    were decided when the server was built.
+
+    Its :attr:`store` is the one the host has **now**: a store an extension
+    contributes at :data:`TASK_STORES` after this was made is the one tasks
+    are kept in, with no step to take. :meth:`bind_store` puts another in its
+    place.
+    """
 
     identifier = TASKS_EXTENSION
 
     def __init__(
         self,
         protocol: TasksProtocol,
-        store: TaskStore,
+        store: Optional[TaskStore],
         modes: Mapping[str, Optional[str]],
         scopes: Mapping[str, tuple[str, ...]],
         tenant_id: Optional[str],
+        *,
+        build: Optional[ProtocolBuild] = None,
     ) -> None:
         self._protocol = protocol
-        self._store = store
+        self._bound: Optional[TaskStore] = store
+        self._build = build
+        self._resolved: Optional[TaskStore] = None
+        self._guards: tuple[Callable[[TaskRecord], bool], ...] = ()
+        self._revision: Any = object()
+        self._tasks = _Told(self)
         self._modes = dict(modes)
         self._scopes = dict(scopes)
         self._tenant = tenant_id
         self._settings = protocol.settings
+
+    # -- where its tasks are kept ---------------------------------------------
+
+    def _read_host(self) -> None:
+        """Read the store and the guards again when the host's registrations
+        changed since they were read; nothing is looked up otherwise."""
+        if self._build is None:
+            return
+        revision = self._build.host.revision
+        if revision != self._revision:
+            self._resolved = self._protocol.store(self._build)
+            self._guards = self._protocol.guards(self._build)
+            self._revision = revision
+
+    @property
+    def store(self) -> TaskStore:
+        """Where this server's tasks are kept."""
+        if self._bound is not None:
+            return self._bound
+        self._read_host()
+        if self._resolved is None:
+            self._resolved = MemoryTaskStore()
+        return self._resolved
+
+    def bind_store(self, store: Optional[TaskStore]) -> None:
+        """Keep this server's tasks in `store` from now on; ``None`` goes back
+        to the host's."""
+        self._bound = store
+
+    # What a consumer written against the private name reads and assigns.
+    _store = property(lambda self: self.store, lambda self, store: self.bind_store(store))
 
     def methods(self) -> Sequence[MethodBinding]:
         return (
@@ -580,15 +883,19 @@ class _Tasks(Extension):
     # -- who may see a task ---------------------------------------------------
 
     def _holds(self, record: TaskRecord) -> bool:
-        if not record.scopes:
-            return True
-        token = current_access_token()
-        return token is not None and set(record.scopes) <= set(token.scopes)
+        """Whether the caller of this request holds the task: the scopes its
+        tool required, and what each guard of the host says."""
+        if record.scopes:
+            token = current_access_token()
+            if token is None or not set(record.scopes) <= set(token.scopes):
+                return False
+        self._read_host()
+        return all(guard(record) for guard in self._guards)
 
     async def _visible(self, task_id: str, *, to_answer: bool = False) -> TaskRecord:
         """The task, for its owner — or, while it asks for input, for the
         principal it asks. "No such task" for anybody else."""
-        record = await self._store.get(task_id)
+        record = await self._tasks.get(task_id)
         if record is not None:
             caller = current_principal(self._tenant)
             if caller == record.owner and self._holds(record):
@@ -600,18 +907,7 @@ class _Tasks(Extension):
     # -- the shapes -----------------------------------------------------------
 
     def _task_2025(self, record: TaskRecord) -> dict[str, Any]:
-        task: dict[str, Any] = {
-            "taskId": record.task_id,
-            "status": record.status,
-            "createdAt": record.created_at,
-            "lastUpdatedAt": record.last_updated_at,
-            "ttl": record.ttl_ms,
-        }
-        if record.status_message:
-            task["statusMessage"] = record.status_message
-        if not record.is_terminal:
-            task["pollInterval"] = self._settings.poll_interval_ms
-        return task
+        return _task_2025(record, self._settings)
 
     def _task(self, record: TaskRecord) -> dict[str, Any]:
         task: dict[str, Any] = {
@@ -671,7 +967,7 @@ class _Tasks(Extension):
         running = self._protocol.running.get(record.task_id)
         if running is None or running._work is None:  # noqa: SLF001
             # Its work is not in this process: the record is all there is.
-            return await self._store.update(
+            return await self._tasks.update(
                 record.task_id, status="cancelled", status_message="cancelled by the client"
             ) or record
         running._cancelled.set()  # noqa: SLF001
@@ -692,12 +988,12 @@ class _Tasks(Extension):
         if not work.done():
             work.cancel()
             await asyncio.wait([work], timeout=self._settings.cancel_grace_seconds)
-        return await self._store.get(record.task_id) or record
+        return await self._tasks.get(record.task_id) or record
 
     async def _result(self, ctx: Any, params: Any) -> dict[str, Any]:
         record = await self._visible(params.task_id)
         if not record.is_terminal:
-            waited = await self._store.wait(record.task_id, self._settings.result_wait_seconds)
+            waited = await self._tasks.wait(record.task_id, self._settings.result_wait_seconds)
             if waited is None:
                 raise _no_such_task(params.task_id)
             record = waited
@@ -729,7 +1025,7 @@ class _Tasks(Extension):
             start = -1
         if start < 0:
             raise MCPError(code=INVALID_PARAMS, message=f"Not a cursor of this server: {cursor!r}")
-        records = await self._store.list(current_principal(self._tenant), limit=start + page + 1)
+        records = await self._tasks.list(current_principal(self._tenant), limit=start + page + 1)
         answer: dict[str, Any] = {
             "tasks": [
                 self._task_2025(record)
@@ -763,12 +1059,30 @@ class _Tasks(Extension):
         record = await self._create(params.name, params.arguments, params.meta, None, work)
         return {"resultType": "task", **self._task(record)}
 
-    async def handshake_era(self, ctx: Any, call_next: Any) -> Any:
-        """Specification 2025-11-25, where the SDK's interception cannot
-        answer: the ``task`` object of a ``tools/call`` and ``execution`` in
-        ``tools/list``. (The ``tasks`` capability of ``initialize`` is the
-        host's to add, from :meth:`TasksProtocol.capabilities`.)"""
+    async def middleware(self, ctx: Any, call_next: Any) -> Any:
+        """What the extension does above the handlers, where the SDK's
+        interception cannot answer.
+
+        Specification 2025-11-25: the ``task`` object of a ``tools/call`` and
+        ``execution`` in ``tools/list``. (The ``tasks`` capability of
+        ``initialize`` is the host's to add, from
+        :meth:`TasksProtocol.capabilities`.) Revision 2026-07-28: a
+        ``subscriptions/listen`` that names tasks to follow.
+
+        The host appends it to every server it builds; a server made by hand
+        appends it itself (``server.middleware.append(extension.middleware)``).
+        """
         method = ctx.method
+        if method == "subscriptions/listen":
+            asked = (ctx.params or {}).get("notifications")
+            task_ids = asked.get("taskIds") if isinstance(asked, Mapping) else None
+            if (
+                task_ids is None
+                or not self._settings.notifications
+                or ctx.protocol_version not in _MODERN
+            ):
+                return await call_next(ctx)
+            return await self._listen(ctx, task_ids)
         if method == "tools/call" and ctx.protocol_version in _HANDSHAKE and ctx.request_id is not None:
             params = ctx.params or {}
             name = params.get("name")
@@ -787,7 +1101,9 @@ class _Tasks(Extension):
                 return await call_next(ctx)
 
             ttl = asked.get("ttl") if isinstance(asked, Mapping) else None
-            record = await self._create(name, params.get("arguments"), params.get("_meta"), ttl, work)
+            record = await self._create(
+                name, params.get("arguments"), params.get("_meta"), ttl, work, session=ctx.session
+            )
             return {"task": self._task_2025(record)}
         result = await call_next(ctx)
         if not isinstance(result, dict):
@@ -799,6 +1115,88 @@ class _Tasks(Extension):
                     listed["execution"] = {"taskSupport": mode}
         return result
 
+    #: The name this had when 2025-11-25 was all it served.
+    handshake_era = middleware
+
+    async def _listen(self, ctx: Any, asked: Any) -> dict[str, Any]:
+        """A ``subscriptions/listen`` stream that follows tasks: acknowledged
+        with the tasks the caller holds, then ``notifications/tasks`` — the
+        whole task, as ``tasks/get`` answers it — for the state each is in
+        and for every change of status, until all of them ended.
+
+        The other notifications a filter may name are not honoured on this
+        stream, and the acknowledgement says so by leaving them out: a client
+        follows them on a stream of their own.
+        """
+        require_client_extension(ctx, TASKS_EXTENSION)
+        subscription_id = ctx.request_id
+        if subscription_id is None:
+            raise MCPError(code=INVALID_REQUEST, message="subscriptions/listen requires a request id")
+        if not isinstance(asked, list) or not all(isinstance(item, str) for item in asked):
+            raise MCPError(code=INVALID_PARAMS, message="taskIds is a list of task ids")
+        settings = self._settings
+        protocol = self._protocol
+        caller = current_principal(self._tenant)
+        token = current_access_token()
+        expires_at = getattr(token, "expires_at", None)
+        deadline = (
+            time.monotonic() + (expires_at - time.time()) if expires_at is not None else None
+        )
+        meta = {SUBSCRIPTION_ID_META_KEY: subscription_id}
+        send = ctx.session.notify
+
+        async def tell(method: Method[Any, None], body: dict[str, Any]) -> None:
+            async with asyncio.timeout(settings.send_timeout_seconds):
+                await send(method, {**body, "_meta": meta})
+
+        task_ids = list(dict.fromkeys(asked))[: settings.max_listened_tasks]
+        # Followed before the tasks are read: a change meanwhile is held.
+        following = protocol._follow(caller, task_ids)  # noqa: SLF001
+        try:
+            records = await asyncio.gather(*(self._tasks.get(task_id) for task_id in task_ids))
+            held = [
+                record
+                for record in records
+                if record is not None and caller == record.owner and self._holds(record)
+            ]
+            # A task that is not the caller's is left out, as one that never was.
+            following.ids = {record.task_id for record in held}
+            await tell(_ACKNOWLEDGED, {"notifications": {"taskIds": [r.task_id for r in held]}})
+            sent: dict[str, tuple[str, str]] = {}
+            going = set(following.ids)
+
+            async def say(record: TaskRecord) -> None:
+                state = (record.status, record.last_updated_at)
+                if sent.get(record.task_id) != state and self._holds(record):
+                    sent[record.task_id] = state
+                    await tell(_TASK_NOTIFICATION, self._detailed(record))
+                if record.is_terminal:
+                    going.discard(record.task_id)
+
+            for record in held:
+                await say(record)
+            while going:
+                if following.pending:
+                    _, record = following.pending.popitem()
+                    await say(record)
+                    continue
+                wait = None
+                if deadline is not None:
+                    wait = deadline - time.monotonic()
+                    if wait <= 0:
+                        break
+                following.wake.clear()
+                try:
+                    async with asyncio.timeout(wait):
+                        await following.wake.wait()
+                except TimeoutError:
+                    break
+        except TimeoutError:
+            logger.info("A stream following tasks was ended: its client reads too slowly")
+        finally:
+            protocol._unfollow(following)  # noqa: SLF001
+        return {"resultType": "complete", "_meta": meta}
+
     async def _create(
         self,
         name: str,
@@ -806,12 +1204,14 @@ class _Tasks(Extension):
         meta: Any,
         ttl: Any,
         work: Callable[[], Awaitable[Any]],
+        *,
+        session: Any = None,
     ) -> TaskRecord:
         owner = current_principal(self._tenant)
         key = str((meta or {}).get(IDEMPOTENCY_KEY_META) or "") if isinstance(meta, Mapping) else ""
         digest = _request_hash(name, arguments)
         if key:
-            existing = await self._store.find_by_key(key, owner)
+            existing = await self._tasks.find_by_key(key, owner)
             if existing is not None:
                 if existing.request_hash != digest:
                     raise MCPError(
@@ -833,10 +1233,14 @@ class _Tasks(Extension):
         )
         try:
             # Kept before it is answered: a task a client holds exists.
-            await self._store.create(record)
+            await self._tasks.create(record)
         except TaskLimitReached as error:
             raise MCPError(code=INVALID_PARAMS, message=str(error)) from None
-        handle = Task(record, self._store)
+        handle = Task(record, self._tasks)
+        if self._settings.notifications:
+            # Specification 2025-11-25: the connection that asked is told.
+            handle._session = session  # noqa: SLF001
+            handle._send_timeout = self._settings.send_timeout_seconds  # noqa: SLF001
         self._protocol.running[record.task_id] = handle
         handle._work = asyncio.ensure_future(self._run(handle, work))  # noqa: SLF001
         return replace(record)
@@ -849,11 +1253,11 @@ class _Tasks(Extension):
         try:
             result = await work()
         except asyncio.CancelledError:
-            record = await self._store.get(task_id)
+            record = await self._tasks.get(task_id)
             changes: dict[str, Any] = {"status": "cancelled"}
             if record is not None and record.partial is not None:
                 changes["result"] = record.partial
-            await self._store.update(
+            await self._tasks.update(
                 task_id, status_message="cancelled by the client", **changes
             )
             raise
@@ -861,12 +1265,12 @@ class _Tasks(Extension):
             failure: dict[str, Any] = {"code": error.error.code, "message": error.error.message}
             if error.error.data is not None:
                 failure["data"] = error.error.data
-            await self._store.update(
+            await self._tasks.update(
                 task_id, status="failed", error=failure, status_message=error.error.message[:200]
             )
         except Exception as error:  # noqa: BLE001 - every failure is a failed task
             logger.exception("Task %s failed", task_id)
-            await self._store.update(
+            await self._tasks.update(
                 task_id,
                 status="failed",
                 error={"code": INTERNAL_ERROR, "message": f"{type(error).__name__}: {error}"},
@@ -874,7 +1278,7 @@ class _Tasks(Extension):
             )
         else:
             if handle._ending is None:  # noqa: SLF001
-                await self._store.update(task_id, status="completed", result=_wire(result) or {})
+                await self._tasks.update(task_id, status="completed", result=_wire(result) or {})
         finally:
             self._protocol.running.pop(task_id, None)
 
@@ -882,11 +1286,42 @@ class _Tasks(Extension):
 # --- The reactor extension ---------------------------------------------------
 
 
+#: The name the extension had before it was public.
+_Tasks = TasksExtension
+
+#: The tasks protocol of this process's host, for :func:`told`.
+_ACTIVE: Optional[TasksProtocol] = None
+
+
+def told(record: TaskRecord) -> None:
+    """Tell who follows a task that it changed status, on this process's
+    host (:meth:`TasksProtocol.told`): for a server whose tasks change
+    outside the extension — a store that reads their state from records of
+    its own. Never waits.
+
+    :raises RuntimeError: when the host did not load the tasks extension.
+    """
+    if _ACTIVE is None:
+        raise RuntimeError(
+            "No host of this process loaded the tasks extension "
+            "(reactor_mcp_server.extensions.tasks)"
+        )
+    _ACTIVE.told(record)
+
+
 class TasksPlugin(McpExtension):
     """The plugin that makes a host speak tasks."""
 
-    def __init__(self, settings: Optional[TaskSettings] = None) -> None:
-        self.protocol = TasksProtocol(settings)
+    def __init__(self, settings: Optional[TaskSettings] = None, bus: Optional[Bus] = None) -> None:
+        self.protocol = TasksProtocol(settings, bus)
+        global _ACTIVE
+        _ACTIVE = self.protocol
+
+    def on_stop(self) -> None:
+        global _ACTIVE
+        self.protocol.close()
+        if _ACTIVE is self.protocol:
+            _ACTIVE = None
 
     def manifest(self) -> PluginManifest:
         from reactor_mcp_server import __version__  # noqa: PLC0415
@@ -897,7 +1332,7 @@ class TasksPlugin(McpExtension):
             display_name="MCP Tasks",
             description="Tool calls that outlive their request (io.modelcontextprotocol/tasks)",
             activation_events=[on_protocol()],
-            contribution_points=[TASK_STORES.id],
+            contribution_points=[TASK_STORES.id, TASK_BUSES.id, TASK_GUARDS.id],
         )
 
     def toolsets(self) -> Sequence[Any]:
@@ -907,10 +1342,13 @@ class TasksPlugin(McpExtension):
         return (self.protocol,)
 
 
-def extension(settings: Optional[TaskSettings] = None) -> ReactorExtension:
+def extension(
+    settings: Optional[TaskSettings] = None, bus: Optional[Bus] = None
+) -> ReactorExtension:
     """The Tasks extension, for ``McpHost.add`` and the entry point
-    ``reactor.mcp.extensions``."""
-    plugin = TasksPlugin(settings)
+    ``reactor.mcp.extensions``. `bus` is what carries a change of status to
+    the streams when no plugin contributes one."""
+    plugin = TasksPlugin(settings, bus)
     return ReactorExtension(
         manifest=ExtensionManifest(
             name="mcp-tasks",

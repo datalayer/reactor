@@ -7,15 +7,17 @@ declares what it is told to, and a caller the handlers see."""
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Iterable, Optional
+from functools import partial
+from typing import Any, AsyncIterator, Iterable, Optional, Sequence
 
 from mcp import types
 from mcp.client import Client
-from mcp.client.extension import advertise
+from mcp.client.extension import ClientExtension, NotificationBinding, advertise
 from mcp.server.auth.provider import AccessToken
 from mcp.types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import reactor_mcp_server.oauth as oauth
 
@@ -45,20 +47,70 @@ class Caller:
         self.token = None
 
 
+class _Anything(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class Hearing(ClientExtension):
+    """A client extension that declares `identifier` and keeps what the
+    server sends under `methods`, in the order it came."""
+
+    def __init__(self, identifier: str, methods: Sequence[str]) -> None:
+        self.identifier = identifier
+        self._methods = tuple(methods)
+        self.heard: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+
+    def notifications(self) -> Sequence[NotificationBinding[Any]]:
+        return [
+            NotificationBinding(
+                method=method, params_type=_Anything, handler=partial(self._take, method)
+            )
+            for method in self._methods
+        ]
+
+    async def _take(self, method: str, params: BaseModel) -> None:
+        self.heard.put_nowait((method, params.model_dump(by_alias=True)))
+
+    async def next(self) -> tuple[str, dict[str, Any]]:
+        """The next notification: waited for, never slept for."""
+        return await asyncio.wait_for(self.heard.get(), 5)
+
+    def nothing(self) -> bool:
+        return self.heard.empty()
+
+
+async def settle(rounds: int = 20) -> None:
+    """Let every task that can run, run: yields, no clock."""
+    for _ in range(rounds):
+        await asyncio.sleep(0)
+
+
 @asynccontextmanager
 async def connected(
-    server: Any, mode: str = MODERN, declares: Iterable[str] = ()
+    server: Any,
+    mode: str = MODERN,
+    declares: Iterable[str] = (),
+    *,
+    hearing: Sequence[ClientExtension] = (),
+    message_handler: Any = None,
 ) -> AsyncIterator["Session"]:
     """A client of `server` speaking `mode` (:data:`MODERN` or :data:`LEGACY`)
-    that declares the extensions in `declares` and nothing else."""
-    extensions = [advertise(identifier) for identifier in declares] or None
-    async with Client(server, mode=mode, extensions=extensions, cache=None) as client:
+    that declares the extensions in `declares` (and those of `hearing`) and
+    nothing else."""
+    extensions = [advertise(identifier) for identifier in declares] + list(hearing) or None
+    async with Client(
+        server, mode=mode, extensions=extensions, cache=None, message_handler=message_handler
+    ) as client:
         yield Session(client)
 
 
 class Session:
     def __init__(self, client: Client) -> None:
         self.client = client
+
+    def open(self, method: str, params: Optional[dict[str, Any]] = None) -> "asyncio.Task[Any]":
+        """A request that stays open, as a task: cancelled, it is closed."""
+        return asyncio.ensure_future(self.request(method, params))
 
     async def request(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """One request, its result as the wire carried it."""

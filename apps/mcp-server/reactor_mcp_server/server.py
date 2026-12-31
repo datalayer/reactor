@@ -653,7 +653,7 @@ class McpHost:
         for protocol in protocols:
             earlier.update(protocol.capabilities(being_built))
         if earlier:
-            server.middleware.append(_OnInitialize(earlier))
+            server.middleware.append(OnInitialize(earlier))
         described = _protocol(server, protocols, extensions, being_built, earlier)
         # Resources, prompts and `on_server` belong to the selection the way
         # tools do: an extension whose toolset is not active — or that was
@@ -780,7 +780,7 @@ def _protocol(
     }
 
 
-class _OnInitialize:
+class OnInitialize:
     """Answer ``initialize`` with the capabilities an extension had before it
     was one (``tasks``, in specification 2025-11-25).
 
@@ -797,6 +797,10 @@ class _OnInitialize:
         if ctx.method == "initialize" and isinstance(result, dict):
             result["capabilities"] = {**self._added, **(result.get("capabilities") or {})}
         return result
+
+
+#: The name it had before it was public.
+_OnInitialize = OnInitialize
 
 
 def _list_server_toolsets_spec(

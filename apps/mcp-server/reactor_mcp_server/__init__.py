@@ -24,6 +24,7 @@ protected resource is, what verifies a token, the scopes a tool requires.
 """
 
 from reactor_mcp_server.app import ToolsetRouter, create_mcp_app
+from reactor_mcp_server.bus import Bus, MemoryBus
 from reactor_mcp_server.extension import (
     McpExtension,
     load_extensions,
@@ -84,6 +85,7 @@ from reactor_mcp_server.server import (
     LIST_SERVER_TOOLSETS,
     BuiltServer,
     McpHost,
+    OnInitialize,
     build_host,
     put_on_server,
 )
@@ -110,7 +112,7 @@ try:
 
     __version__ = _distribution_version("reactor_mcp_server")
 except Exception:  # pragma: no cover - not installed as a distribution
-    __version__ = "1.5.14"
+    __version__ = "1.5.15"
 
 __all__ = [
     "ADMISSIONS",
@@ -119,6 +121,7 @@ __all__ = [
     "APPROVAL_SECONDS",
     "ApprovalRefused",
     "BuiltServer",
+    "Bus",
     "ENTRY_POINT_GROUP",
     "FILES_TOOLS",
     "FILES_TOOLSET",
@@ -131,7 +134,9 @@ __all__ = [
     "JWTVerifier",
     "McpExtension",
     "McpHost",
+    "MemoryBus",
     "OAuth",
+    "OnInitialize",
     "OAuthExtension",
     "PROMPTS",
     "PathOutsideRoot",
