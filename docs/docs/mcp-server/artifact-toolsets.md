@@ -99,7 +99,44 @@ writes.
 
 ## A page for a tool
 
-A tool may show its artifact in the conversation ([MCP Apps](/mcp-server/protocol-extensions)):
-the package then serves its viewer as one self-contained `ui://` resource and
-names it on `<kind>_read` (`ui=`). The page joins nothing by itself: it draws
-the result of the tool that opened it.
+A kind may show its artifact in the conversation, on a host of
+[MCP Apps](/mcp-server/protocol-extensions) (the stable revision,
+2026-01-26). Documents, decks and spreadsheets do, each with one more tool.
+
+- **The tool.** `<kind>_show`, a read: `deck_show`, `document_show`,
+  `spreadsheet_show`. It is not `<kind>_read`, whose result is
+  written for a model: the result of `<kind>_show` is written for a page.
+  `content` is one sentence (the model learns what was shown, not the
+  artifact a second time) and `structuredContent` is what the page draws,
+  with `query`, the arguments that ask for the same run again. A long
+  artifact is shown by runs (`offset` and `limit`, or the kind's own: a
+  sheet and a first row).
+- **The page.** One resource, `ui://<entry point>/view.html`
+  (`text/html;profile=mcp-app`), named by the tool (`ui=`, the
+  `_meta.ui.resourceUri` of the listing). It is one HTML document with
+  everything inline: the kind's script and stylesheet, built with the
+  package and carried by its wheel (`datalayer_<package>/view/view.js`,
+  `view.css`), and the lines that speak with the host. It declares no
+  `csp` and no `permissions`, so a host gives it the most restrictive
+  sandbox; the document carries the same policy itself
+  (`default-src 'none'`, the two scripts named by their hashes, pictures
+  from `data:` only).
+- **What the page does.** It draws the result of the call that opened it.
+  It may ask the host to call `<kind>_show` again (the next run, or a fresh
+  read: Refresh) and to open a link (`ui/open-link`, `http`, `https` and
+  `mailto` only). It calls no other tool, fetches nothing, holds no token
+  and joins no room: what it shows is what the caller of the tool may read.
+- **An artifact is data.** The page writes text as text and never as markup,
+  follows no link by itself and runs nothing an artifact carries. What a
+  kind cannot draw without running code is not sent to the page: a deck's
+  own components are named, their source stays on the server.
+- **The host.** The server must load the `mcp-apps` extension
+  (`reactor_mcp_server.extensions.apps`), which serves the resource and
+  lists the tool's page. A server that loads a kind with a page and not
+  `mcp-apps` refuses to start. A client that has no MCP Apps still calls
+  `<kind>_show` and reads its sentence.
+
+The frame of the kinds that live in a room (`loro_sync.mcp`, from 2.5.1)
+writes the document and the tool's declaration: a kind names the package
+that ships its drawing (`view`), writes `<kind>_show` and its bundle, which
+exposes `window.datalayerView = { render(root, data, host) }`.
