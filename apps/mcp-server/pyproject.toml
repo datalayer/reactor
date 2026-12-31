@@ -33,7 +33,16 @@ dependencies = [
 server = ["uvicorn[standard]"]
 # The ready verifier of signed tokens, `reactor_mcp_server.oauth.JWTVerifier`.
 oauth = ["pyjwt[crypto]>=2.8"]
-test = ["pytest", "pytest-asyncio", "httpx", "uvicorn[standard]", "pyjwt[crypto]>=2.8"]
+# Reading SKILL.md frontmatter, for `reactor_mcp_server.extensions.skills`.
+skills = ["mcp[skills]>=2.4.1,<3"]
+test = [
+    "pytest",
+    "pytest-asyncio",
+    "httpx",
+    "uvicorn[standard]",
+    "pyjwt[crypto]>=2.8",
+    "mcp[skills]>=2.4.1,<3",
+]
 
 [project.scripts]
 reactor-mcp-server = "reactor_mcp_server.__main__:main"
@@ -45,6 +54,8 @@ reactor-mcp-server = "reactor_mcp_server.__main__:main"
 # loads by name (`load_extensions(["mcp-tasks", ...])`).
 mcp-tasks = "reactor_mcp_server.extensions.tasks:extension"
 mcp-events = "reactor_mcp_server.extensions.events:extension"
+mcp-skills = "reactor_mcp_server.extensions.skills:extension"
+mcp-apps = "reactor_mcp_server.extensions.apps:extension"
 
 [project.urls]
 Homepage = "https://datalayer.ai"
