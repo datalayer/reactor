@@ -433,7 +433,8 @@ class Task:
     # -- progress -------------------------------------------------------------
 
     async def status(self, message: str) -> None:
-        """Say where the work is (``statusMessage``)."""
+        """Say where the work is (``statusMessage``). Who follows the task is
+        told, once for each new message."""
         await self._store.update(self.task_id, status_message=message)
 
     async def partial(self, result: Any) -> None:
@@ -609,9 +610,10 @@ class TasksProtocol(ProtocolExtension):
         #: The listen streams of this process, by the task they follow.
         self._followers: dict[str, dict[int, _Following]] = {}
         self._listens: dict[str, int] = {}
-        # The status last told of each task still going, and the tasks whose
-        # end was told (the last of them: an end is told once).
-        self._last: dict[str, str] = {}
+        # What was last told of each task still going, its status and its
+        # status message, and the tasks whose end was told (the last of
+        # them: an end is told once).
+        self._last: dict[str, tuple[str, Optional[str]]] = {}
         self._ended: deque[str] = deque()
         self._ended_ids: set[str] = set()
         if bus is not None:
@@ -643,12 +645,15 @@ class TasksProtocol(ProtocolExtension):
             self._leave = None
 
     def told(self, record: TaskRecord) -> None:
-        """A task changed status: tell who follows it. Never waits.
+        """A task changed status, or the message of its status: tell who
+        follows it. Never waits.
 
         Called by the extension for every change it makes; a server whose
         tasks change elsewhere (a store that reads their state from records
-        of its own) calls it with the record as it now is. The same status
-        twice is told once.
+        of its own) calls it with the record as it now is. What is compared
+        is the pair, status and status message: a task that stays ``working``
+        and says something new is told, the same pair twice is told once,
+        and an end is told once whatever it says after.
         """
         if not self.settings.notifications:
             return
@@ -661,10 +666,11 @@ class TasksProtocol(ProtocolExtension):
             self._ended_ids.add(task_id)
             if len(self._ended) > 4096:
                 self._ended_ids.discard(self._ended.popleft())
-        elif self._last.get(task_id) == record.status:
-            return
         else:
-            self._last[task_id] = record.status
+            state = (record.status, record.status_message)
+            if self._last.get(task_id) == state:
+                return
+            self._last[task_id] = state
         told = replace(record)
         running = self.running.get(task_id)
         if running is not None:
@@ -787,7 +793,8 @@ class _Following:
 
 
 class _Told:
-    """The store of an extension, with every change of status told."""
+    """The store of an extension, with every change of status, and of the
+    message of a status, told."""
 
     def __init__(self, extension: "TasksExtension") -> None:
         self._extension = extension
@@ -797,9 +804,19 @@ class _Told:
 
     async def update(self, task_id: str, **changes: Any) -> Optional[TaskRecord]:
         record = await self._extension.store.update(task_id, **changes)
-        # Told when the status asked is the status kept: the first ending is
-        # the ending, and a later one changes nothing a client reads.
-        if record is not None and changes.get("status") == record.status:
+        if record is None:
+            return None
+        # Told when what was asked is what is kept: the first ending is the
+        # ending, and a later one changes nothing a client reads. A message
+        # asked alone is a change of the status it is said under.
+        if "status" in changes:
+            kept = changes["status"] == record.status
+        else:
+            kept = (
+                "status_message" in changes
+                and changes["status_message"] == record.status_message
+            )
+        if kept:
             self._extension._protocol.told(record)  # noqa: SLF001
         return record
 
@@ -1162,11 +1179,13 @@ class TasksExtension(Extension):
             # A task that is not the caller's is left out, as one that never was.
             following.ids = {record.task_id for record in held}
             await tell(_ACKNOWLEDGED, {"notifications": {"taskIds": [r.task_id for r in held]}})
-            sent: dict[str, tuple[str, str]] = {}
+            sent: dict[str, tuple[str, Optional[str], str]] = {}
             going = set(following.ids)
 
             async def say(record: TaskRecord) -> None:
-                state = (record.status, record.last_updated_at)
+                # The record a change left meanwhile may be the one read:
+                # the same state is sent once, a new message of it is sent.
+                state = (record.status, record.status_message, record.last_updated_at)
                 if sent.get(record.task_id) != state and self._holds(record):
                     sent[record.task_id] = state
                     await tell(_TASK_NOTIFICATION, self._detailed(record))

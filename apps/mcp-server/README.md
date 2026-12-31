@@ -292,6 +292,8 @@ between the call's answer and the listen is missed; the stream is closed
 with its result once every task it follows has ended. In specification
 2025-11-25 the connection that created a task is sent
 `notifications/tasks/status` with the task as `tasks/get` writes it there.
+A new message of a status that stays is a change too (`task.status(…)`
+on a task still `working`): each is told once, and an end is told once.
 Nobody waits for a client: a change is handed to a `Bus` and each stream
 sends it in its own time, the latest state of a task only. A stream follows
 64 tasks at most and a principal holds 16 of them (`TaskSettings`);

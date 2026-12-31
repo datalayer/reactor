@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reactor_mcp_server"
-version = "1.5.15"
+version = "1.5.16"
 description = "An extensible MCP server built on Reactor: tools are contributions, and a contribution can be extended"
 readme = "README.md"
 license = { text = "BSD-3-Clause" }
@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "datalayer_reactor>=1.5.15",
+    "datalayer_reactor>=1.5.16",
     "mcp>=2.4.1,<3",
     "starlette",
 ]
