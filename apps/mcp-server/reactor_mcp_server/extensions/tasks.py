@@ -6,7 +6,7 @@
 
 The MCP Tasks extension (``io.modelcontextprotocol/tasks``), as a reactor
 extension. A host that loads it honours ``@tool(task="optional")`` and
-``@tool(task="required")``: the call answers a **task** at once, the work goes
+``@tool(task="required")``: the call answers a **task**, the work goes
 on, and the client asks for the outcome whenever it likes — from another
 connection, after a reconnect, from a server that keeps no session.
 
@@ -20,6 +20,16 @@ Both shapes of the protocol are spoken, and a client gets the one it asked in:
   the request, ``tools/list`` says which tools take one
   (``execution.taskSupport``), and ``tasks/get``, ``tasks/result`` (which
   waits for the end), ``tasks/list`` and ``tasks/cancel`` are served.
+
+**A short call answers inline.** In the extension's shape the server decides
+call by call, and a call of an ``optional`` tool that ends within
+:attr:`TaskSettings.inline_seconds` answers what the plain call would: no
+task is created, none is ever visible. A call still running at the bound
+answers a task, and the work it started is the task's: nothing runs twice.
+A ``required`` tool, a call carrying an idempotency key and a handler that
+asks for input or says its ending early are tasks at once. Specification
+2025-11-25 has no such window: a request that carries ``task`` is answered
+a task (its *Result Retrieval* rule 1).
 
 Four rules, and most of the code is one of them.
 
@@ -584,6 +594,14 @@ class TaskSettings:
     max_listens_per_principal: int = 16
     #: The longest one write to a client may take; past it the stream ends.
     send_timeout_seconds: float = 30.0
+    #: How long a call of an ``optional`` tool may take and still answer
+    #: inline, as the plain call, to a client that declared the extension;
+    #: still running then, it answers a task. ``0``: a task at once.
+    inline_seconds: float = 5.0
+
+    def __post_init__(self) -> None:
+        if self.inline_seconds < 0:
+            raise ValueError(f"inline_seconds is {self.inline_seconds}: 0 or more")
 
     def ttl(self, asked: Any) -> int:
         try:
@@ -821,6 +839,48 @@ class _Told:
         return record
 
 
+class _Window:
+    """What the handle of a call that may still answer inline has for a
+    store: nothing is kept until :meth:`keep`.
+
+    What a handler says of a task not kept yet — a message, a partial
+    result, the record it stands for — is held on the record the task would
+    be created from. A change of status is what only a task can say (input
+    is required, the ending said early): the task is kept first.
+    """
+
+    def __init__(self, record: TaskRecord, keep: Callable[[], Awaitable[Any]]) -> None:
+        self.record = record
+        self._keep = keep
+        self._keeping = asyncio.Lock()
+        #: Where the task is kept, once it is.
+        self._tasks: Optional[_Told] = None
+        #: Done when a handler had the task kept: the call answers it.
+        self.asked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    @property
+    def kept(self) -> bool:
+        return self._tasks is not None
+
+    async def keep(self) -> None:
+        """Create the task, once, whoever asks first."""
+        async with self._keeping:
+            if self._tasks is None:
+                self._tasks = await self._keep()
+
+    async def update(self, task_id: str, **changes: Any) -> Optional[TaskRecord]:
+        if self._tasks is None:
+            if "status" not in changes:
+                for name, value in changes.items():
+                    setattr(self.record, name, value)
+                return self.record
+            await self.keep()
+            if not self.asked.done():
+                self.asked.set_result(None)
+        assert self._tasks is not None
+        return await self._tasks.update(task_id, **changes)
+
+
 class TasksExtension(Extension):
     """The SDK extension of one built server: ``tasks/*`` and the interception
     of ``tools/call``. Which tools are tasks and which scopes they require
@@ -855,6 +915,8 @@ class TasksExtension(Extension):
         self._scopes = dict(scopes)
         self._tenant = tenant_id
         self._settings = protocol.settings
+        #: The calls being stopped whose request was over before a task was.
+        self._halting: set[asyncio.Future[None]] = set()
 
     # -- where its tasks are kept ---------------------------------------------
 
@@ -987,6 +1049,12 @@ class TasksExtension(Extension):
             return await self._tasks.update(
                 record.task_id, status="cancelled", status_message="cancelled by the client"
             ) or record
+        await self._halt(running, running._work)  # noqa: SLF001
+        return await self._tasks.get(record.task_id) or record
+
+    async def _halt(self, running: Task, work: "asyncio.Future[Any]") -> None:
+        """Stop what `running` does, as its handler said how, then `work`,
+        the wait for it."""
         running._cancelled.set()  # noqa: SLF001
         stopped = True
         for stop in running._stops:  # noqa: SLF001
@@ -997,15 +1065,13 @@ class TasksExtension(Extension):
                 stopped = stopped and outcome is not False
             except Exception:  # noqa: BLE001 - the cancellation goes on
                 stopped = False
-                logger.exception("Task %s could not be stopped", record.task_id)
-        work = running._work  # noqa: SLF001
+                logger.exception("Task %s could not be stopped", running.task_id)
         if running._cooperates and stopped:  # noqa: SLF001
             # The moment a handler needs to hand back what the work produced.
             await asyncio.wait([work], timeout=self._settings.cancel_grace_seconds)
         if not work.done():
             work.cancel()
             await asyncio.wait([work], timeout=self._settings.cancel_grace_seconds)
-        return await self._tasks.get(record.task_id) or record
 
     async def _result(self, ctx: Any, params: Any) -> dict[str, Any]:
         record = await self._visible(params.task_id)
@@ -1073,8 +1139,61 @@ class TasksExtension(Extension):
         async def work() -> Any:
             return _wire(await call_next(ctx))
 
-        record = await self._create(params.name, params.arguments, params.meta, None, work)
-        return {"resultType": "task", **self._task(record)}
+        meta = params.meta
+        bound = self._settings.inline_seconds
+        keyed = isinstance(meta, Mapping) and bool(meta.get(IDEMPOTENCY_KEY_META))
+        if mode == "required" or bound <= 0 or keyed:
+            # A task at once: the tool is only ever one, the server has no
+            # window, or the record is what makes a retry the same call.
+            record = await self._create(params.name, params.arguments, meta, None, work)
+            return {"resultType": "task", **self._task(record)}
+        return await self._windowed(params, ctx, call_next)
+
+    async def _windowed(self, params: Any, ctx: Any, call_next: Any) -> Any:
+        """Start the call and answer what it returns when it ends within the
+        bound; a task otherwise, whose work is the call already running."""
+        record = self._record(params.name, _request_hash(params.name, params.arguments), "", None)
+        handle: Optional[Task] = None
+
+        async def call() -> Any:
+            _CURRENT.set(handle)
+            return await call_next(ctx)
+
+        async def adopted() -> Any:
+            # Cancelling the task cancels the call it waits for.
+            return await job
+
+        async def keep() -> _Told:
+            assert handle is not None
+            await self._keep(record, adopted, handle=handle)
+            return self._tasks
+
+        window = _Window(record, keep)
+        handle = Task(record, window)
+        job = asyncio.ensure_future(call())
+        try:
+            await asyncio.wait(
+                {job, window.asked},
+                timeout=self._settings.inline_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if job.done() and not window.kept:
+                # The plain call: its result, or what it raised.
+                return job.result()
+            await window.keep()
+        except BaseException:
+            # The request was cancelled, or the task could not be kept:
+            # nobody would ever read what the call answers. Stopped as a
+            # task is, and not waited for: this request is over.
+            if not window.kept and not job.done():
+                halting = asyncio.ensure_future(self._halt(handle, job))
+                self._halting.add(halting)
+                halting.add_done_callback(self._halting.discard)
+            raise
+        finally:
+            window.asked.cancel()
+        kept = await self._tasks.get(record.task_id)
+        return {"resultType": "task", **self._task(kept or record)}
 
     async def middleware(self, ctx: Any, call_next: Any) -> Any:
         """What the extension does above the handlers, where the SDK's
@@ -1241,21 +1360,37 @@ class TasksExtension(Extension):
                         ),
                     )
                 return existing
-        record = TaskRecord(
+        return await self._keep(self._record(name, digest, key, ttl), work, session=session)
+
+    def _record(self, name: str, digest: str, key: str, ttl: Any) -> TaskRecord:
+        """The record of a new task of the caller of this request."""
+        return TaskRecord(
             task_id=f"tsk_{uuid.uuid4().hex}",
-            owner=owner,
+            owner=current_principal(self._tenant),
             tool=name,
             ttl_ms=self._settings.ttl(ttl),
             scopes=self._scopes.get(name, ()),
             idempotency_key=key,
             request_hash=digest,
         )
+
+    async def _keep(
+        self,
+        record: TaskRecord,
+        work: Callable[[], Awaitable[Any]],
+        *,
+        session: Any = None,
+        handle: Optional[Task] = None,
+    ) -> TaskRecord:
+        """Keep `record` and run `work` as its task. `handle` is the one a
+        call already running holds (:meth:`_windowed`)."""
         try:
             # Kept before it is answered: a task a client holds exists.
             await self._tasks.create(record)
         except TaskLimitReached as error:
             raise MCPError(code=INVALID_PARAMS, message=str(error)) from None
-        handle = Task(record, self._tasks)
+        if handle is None:
+            handle = Task(record, self._tasks)
         if self._settings.notifications:
             # Specification 2025-11-25: the connection that asked is told.
             handle._session = session  # noqa: SLF001
