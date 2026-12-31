@@ -17,21 +17,31 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import MCPServer
-from reactor import PluginPlatform
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+from reactor import PluginPlatform, ReactorExtension
 
-from reactor_mcp_server.extension import McpExtension, manifest_of
+from reactor_mcp_server.extension import McpExtension, manifest_of, with_points
 from reactor_mcp_server.points import (
     ADMISSIONS,
     PROMPTS,
     PROTECTED_RESOURCES,
+    PROTOCOL_EXTENSIONS,
     RESOURCES,
+    ROUTES,
     TOKEN_VERIFIERS,
     TOOLS,
     TOOLSETS,
+    on_protocol,
     on_toolset,
+)
+from reactor_mcp_server.protocol import (
+    ProtocolBuild,
+    ProtocolExtension,
+    as_protocol_extension,
 )
 from reactor_mcp_server.tools import ToolSpec, resolve
 from reactor_mcp_server.toolsets import (
@@ -58,6 +68,11 @@ class BuiltServer:
     toolsets: frozenset[str]
     tools: tuple[ToolSpec, ...] = ()
     unknown: frozenset[str] = frozenset()
+    #: The SDK extensions this server was made with.
+    extensions: tuple[Extension, ...] = ()
+    #: What this server speaks, as :meth:`McpHost.describe_protocol` answers:
+    #: computed when the server is built, read for every answer after.
+    protocol: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -77,16 +92,21 @@ class McpHost:
     name: str = "reactor-mcp-server"
     instructions: str = ""
     platform: PluginPlatform = field(default_factory=PluginPlatform)
-    #: How a server is made, given this host's name and instructions.
+    #: How a server is made, given this host's name, its instructions and
+    #: the SDK extensions the host's plugins contributed
+    #: (``MCPServer(extensions=…)``).
     #:
     #: A host that serves over HTTP usually needs more than a bare
     #: `MCPServer` — a subclass carrying CORS, an authentication middleware,
     #: a token verifier the deployment configured. A selection is served by
     #: the server built for it, so that subclass has to be what `build`
-    #: makes, not something wrapped around it afterwards.
-    server_factory: Callable[[str, Optional[str]], MCPServer] = field(
-        default=lambda name, instructions: MCPServer(
-            name=name, instructions=instructions
+    #: makes, not something wrapped around it afterwards. The extensions are
+    #: fixed when an `MCPServer` is constructed, which is why they are handed
+    #: to the factory: a factory that drops them serves the core protocol
+    #: while the host advertises more, and `build` refuses that server.
+    server_factory: Callable[[str, Optional[str], Sequence[Extension]], MCPServer] = field(
+        default=lambda name, instructions, extensions: MCPServer(
+            name=name, instructions=instructions, extensions=extensions
         )
     )
     #: Put `list_server_toolsets` on every built server: the answer `/toolsets`
@@ -109,8 +129,16 @@ class McpHost:
 
     # --- Extensions ----------------------------------------------------------
 
-    def add(self, extension: McpExtension) -> str:
-        """Register one extension. Answers the plugin name it registered as."""
+    def add(self, extension: Union[McpExtension, ReactorExtension]) -> str:
+        """Register one extension. Answers the name it registered as.
+
+        A plugin (:class:`McpExtension`) or a reactor extension grouping
+        several (:class:`reactor.ReactorExtension`): its plugins are
+        registered under its name, listed by ``platform.list_extensions()``
+        and taken away together.
+        """
+        if isinstance(extension, ReactorExtension):
+            return self._add_grouped(extension)
         manifest = manifest_of(extension)
         if manifest.name in self._registered:
             logger.info("MCP extension '%s' is already registered", manifest.name)
@@ -123,7 +151,30 @@ class McpHost:
         self.revision += 1
         return manifest.name
 
-    def add_all(self, extensions: Iterable[McpExtension]) -> list[str]:
+    def _add_grouped(self, extension: ReactorExtension) -> str:
+        if extension.name in {item["name"] for item in self.platform.list_extensions()}:
+            logger.info("MCP extension '%s' is already registered", extension.name)
+            return extension.name
+        for manifest, plugin in extension.plugins:
+            if not isinstance(plugin, McpExtension):
+                raise ValueError(
+                    f"Plugin {manifest.name} of extension {extension.name} is not an McpExtension"
+                )
+        self.platform.register_extension_object(
+            replace(
+                extension,
+                plugins=[(with_points(manifest), plugin) for manifest, plugin in extension.plugins],
+            )
+        )
+        for manifest, plugin in extension.plugins:
+            self._registered[manifest.name] = plugin
+        self._built.clear()
+        self.revision += 1
+        return extension.name
+
+    def add_all(
+        self, extensions: Iterable[Union[McpExtension, ReactorExtension]]
+    ) -> list[str]:
         return [self.add(extension) for extension in extensions]
 
     def start(self) -> None:
@@ -213,6 +264,112 @@ class McpHost:
                 )
         return resolved
 
+    # --- Beyond the core protocol --------------------------------------------
+
+    def protocol_extensions(self, tenant_id: Optional[str] = None) -> list[ProtocolExtension]:
+        """The protocol extensions the registered plugins contributed.
+
+        Reading them is what wakes a plugin held for it
+        (:func:`~reactor_mcp_server.points.on_protocol`): the event is fired
+        here rather than left to the first read of the point, so a plugin
+        registered after a server was built is woken too.
+        """
+        self.platform.fire_event(on_protocol())
+        found: dict[str, ProtocolExtension] = {}
+        for item in self.platform.get_contributions(PROTOCOL_EXTENSIONS, tenant_id=tenant_id):
+            extension = as_protocol_extension(item.value)
+            if extension.identifier in found:
+                raise ValueError(
+                    f"The extension {extension.identifier} was contributed twice, "
+                    f"the second time by {item.plugin}: a host serves one of each"
+                )
+            found[extension.identifier] = extension
+        return list(found.values())
+
+    def describe_protocol(
+        self,
+        selection: Optional[Selection] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Mapping[str, Any]:
+        """What a selection's server speaks, read from what was contributed.
+
+        ``capabilities`` is what ``server/discover`` and ``initialize``
+        answer (the SDK reads the same extensions), ``extensions`` the
+        identifiers and settings among them, ``extensionsInfo`` what an
+        extension publishes before a client connects, and ``name``,
+        ``version``, ``instructions`` and ``protocolVersions`` what the
+        server says of itself. Nothing is hand-written by the server built on
+        this, and nothing is computed per request: the answer is made with
+        the server and kept with it.
+        """
+        return self.build(selection, tenant_id=tenant_id).protocol
+
+    def check(self, tenant_id: Optional[str] = None) -> None:
+        """Refuse now what building a server would refuse, building nothing.
+
+        Read from what is contributed: no server is made and no toolset is
+        woken. For a deployment to call when it starts
+        (:func:`~reactor_mcp_server.app.create_mcp_app` does).
+
+        :raises ValueError: for a tool that declares ``task`` or ``ui`` with
+            no loaded extension honouring it, or a contribution at a point no
+            loaded plugin opened.
+        """
+        self._checked(
+            self.offered_tools(None, tenant_id), self.protocol_extensions(tenant_id), tenant_id
+        )
+
+    def _checked(
+        self,
+        specs: Sequence[ToolSpec],
+        protocols: Sequence[ProtocolExtension],
+        tenant_id: Optional[str],
+    ) -> None:
+        """Refuse what was declared and would not be served.
+
+        A tool that is a task, or has a page, on a host where no loaded
+        extension honours that; something contributed at a point no loaded
+        plugin opened. Either would be served as if it had not been said.
+        """
+        honoured: set[str] = set()
+        for protocol in protocols:
+            honoured |= protocol.tool_fields
+        for spec in specs:
+            for name in ("task", "ui"):
+                if getattr(spec, name) and name not in honoured:
+                    raise ValueError(
+                        f"Tool {spec.name} declares {name}={getattr(spec, name)!r} and no "
+                        f"loaded extension honours it: add the extension that serves "
+                        f"`{name}` to this host (reactor_mcp_server.extensions)"
+                    )
+        # The server's own points are open whatever is registered.
+        opened: set[str] = {
+            point.id
+            for point in (
+                TOOLS,
+                TOOLSETS,
+                RESOURCES,
+                PROMPTS,
+                PROTECTED_RESOURCES,
+                TOKEN_VERIFIERS,
+                ADMISSIONS,
+                PROTOCOL_EXTENSIONS,
+                ROUTES,
+            )
+        }
+        for plugin in self.platform.list_plugins():
+            if plugin["enabled"]:
+                opened.update(plugin["contribution_points"])
+        for described in self.platform.describe_contributions(tenant_id):
+            point = described["point"]
+            # A contribution of one point (`mcp.tools::name`) is the point's.
+            if point.startswith("mcp.") and point.split("::", 1)[0] not in opened:
+                plugins = sorted({item["plugin"] for item in described["contributions"]})
+                raise ValueError(
+                    f"{', '.join(plugins)} contributed at {point}, which no loaded "
+                    "plugin opened: add the extension that reads it to this host"
+                )
+
     # --- OAuth ---------------------------------------------------------------
 
     def oauth(self) -> Any:
@@ -250,8 +407,12 @@ class McpHost:
                 "A protected resource was contributed and nothing verifies its "
                 "tokens: contribute a token verifier"
             )
+        resource = resources[0]
+        described = ProtocolBuild(host=self, tenant_id=None)
+        for protocol in self.protocol_extensions():
+            resource = protocol.protected_resource(resource, described)
         return OAuth(
-            resource=resources[0],
+            resource=resource,
             verifier=as_verifier(verifiers),
             admissions=tuple(admissions),
         )
@@ -442,10 +603,23 @@ class McpHost:
             else:
                 names = (*(spec.name for spec in specs), LIST_SERVER_TOOLSETS)
                 specs = [*specs, _list_server_toolsets_spec(self, active, names, tenant_id)]
+        protocols = self.protocol_extensions(tenant_id)
+        self._checked(specs, protocols, tenant_id)
+        being_built = ProtocolBuild(host=self, tenant_id=tenant_id, tools=tuple(specs))
+        for protocol in protocols:
+            specs = [protocol.tool(spec, being_built) for spec in specs]
+        being_built = replace(being_built, tools=tuple(specs))
+        made = [(protocol, protocol.extension(being_built)) for protocol in protocols]
+        extensions = tuple(extension for _, extension in made if extension is not None)
         server = self.server_factory(
-            self.name, self.instructions_for(active, tenant_id) or None
+            self.name, self.instructions_for(active, tenant_id) or None, extensions
         )
         put_on_server(server, specs)
+        for protocol, extension in made:
+            protocol.on_server(server, being_built, extension)
+        described = _protocol(server, protocols, extensions, being_built)
+        if extensions:
+            server.middleware.append(_OnInitialize(described["capabilities"]))
         # Resources, prompts and `on_server` belong to the selection the way
         # tools do: an extension whose toolset is not active — or that was
         # woken by some other client's URL — puts nothing on this server.
@@ -473,6 +647,8 @@ class McpHost:
             toolsets=active,
             tools=tuple(specs),
             unknown=unknown,
+            extensions=extensions,
+            protocol=described,
         )
         self._built[(tenant_id, key)] = built
         logger.info(
@@ -529,6 +705,68 @@ def _description(
         "tools": sorted(tools),
         "unknown": sorted(unknown),
     }
+
+
+def _protocol(
+    server: MCPServer,
+    protocols: Sequence[ProtocolExtension],
+    extensions: Sequence[Extension],
+    build: ProtocolBuild,
+) -> dict[str, Any]:
+    """What a built server speaks: the answer of `describe_protocol`."""
+    # What the SDK itself answers `server/discover` and `initialize` with,
+    # asked of the server rather than written again here.
+    capabilities = server._lowlevel_server.get_capabilities(  # noqa: SLF001
+        protocol_version=MODERN_PROTOCOL_VERSIONS[-1]
+    ).model_dump(by_alias=True, exclude_none=True, mode="json")
+    advertised = capabilities.get("extensions") or {}
+    missing = [item.identifier for item in extensions if item.identifier not in advertised]
+    if missing:
+        raise ValueError(
+            f"The server factory made a server without {', '.join(missing)}: pass the "
+            "extensions it is given to MCPServer(extensions=…)"
+        )
+    info: dict[str, Any] = {}
+    for protocol in protocols:
+        capabilities.update(protocol.capabilities(build))
+        card = protocol.card(build)
+        if card:
+            info[protocol.identifier] = dict(card)
+    return {
+        "name": server.name,
+        "title": server.title,
+        "version": server.version,
+        "description": server.description,
+        "instructions": server.instructions,
+        "protocolVersions": [*HANDSHAKE_PROTOCOL_VERSIONS, *MODERN_PROTOCOL_VERSIONS],
+        "capabilities": capabilities,
+        "extensions": advertised,
+        "extensionsInfo": info,
+    }
+
+
+class _OnInitialize:
+    """Advertise what a server speaks to a client of the ``initialize``
+    handshake too.
+
+    ``capabilities.extensions`` is not in the schema of the revisions before
+    2026-07-28, and the SDK leaves it out of their ``initialize`` answer; the
+    extensions are negotiated there all the same, so the answer carries
+    them, with the capabilities an extension had before it was one.
+    """
+
+    def __init__(self, capabilities: Mapping[str, Any]) -> None:
+        self._added = {
+            name: value
+            for name, value in capabilities.items()
+            if name not in ("tools", "resources", "prompts", "logging", "completions")
+        }
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        result = await call_next(ctx)
+        if ctx.method == "initialize" and isinstance(result, dict):
+            result["capabilities"] = {**self._added, **(result.get("capabilities") or {})}
+        return result
 
 
 def _list_server_toolsets_spec(
@@ -598,16 +836,19 @@ def _apply(register: Any, server: MCPServer, what: str, plugin: str) -> None:
 
 
 def build_host(
-    extensions: Iterable[McpExtension],
+    extensions: Iterable[Union[McpExtension, ReactorExtension]],
     *,
     name: str = "reactor-mcp-server",
     instructions: str = "",
-    server_factory: Optional[Callable[[str, Optional[str]], MCPServer]] = None,
+    server_factory: Optional[
+        Callable[[str, Optional[str], Sequence[Extension]], MCPServer]
+    ] = None,
     toolsets_tool: bool = False,
 ) -> McpHost:
     """A started host with these extensions on it.
 
-    `server_factory` is how each selection's server is made — a deployment
+    `server_factory` is how each selection's server is made, given the name,
+    the instructions and the SDK extensions to make it with — a deployment
     serving a subclass of `MCPServer` names it here. `toolsets_tool`
     puts `list_server_toolsets` on every server built.
     """

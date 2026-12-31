@@ -24,16 +24,18 @@ from __future__ import annotations
 import inspect
 import logging
 from dataclasses import replace
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Sequence, Union
 
-from reactor import PluginContributions, PluginManifest
+from reactor import PluginContributions, PluginManifest, ReactorExtension
 from reactor.hooks import hookimpl
 
 from reactor_mcp_server.points import (
     ADMISSIONS,
     PROMPTS,
     PROTECTED_RESOURCES,
+    PROTOCOL_EXTENSIONS,
     RESOURCES,
+    ROUTES,
     TOKEN_VERIFIERS,
     TOOLS,
     TOOLSETS,
@@ -99,6 +101,41 @@ class McpExtension:
 
     def prompts(self) -> Sequence[Any]:
         """Callables that register MCP prompts on a server."""
+        return ()
+
+    # --- Beyond the core protocol --------------------------------------------
+
+    def protocol_extensions(self) -> Sequence[Any]:
+        """What this plugin makes every server of the host speak beyond the
+        core protocol: :class:`~reactor_mcp_server.protocol.ProtocolExtension`,
+        or the MCP SDK's own ``Extension``. The plugins of
+        :mod:`reactor_mcp_server.extensions` (tasks, events, skills, apps) are
+        written with this; a server's own plugin rarely is."""
+        return ()
+
+    def routes(self) -> Sequence[Any]:
+        """HTTP routes beside the MCP endpoint: callables taking the host and
+        the endpoint's path, answering Starlette routes."""
+        return ()
+
+    def contributions(self) -> Sequence[tuple[Any, Any]]:
+        """What this plugin contributes at points **another** extension
+        opened: pairs of the point and the value.
+
+        How a server declares what a protocol extension serves for it — an
+        event type, a skill, a page — without this class knowing any of
+        them::
+
+            def contributions(self):
+                return [
+                    (EVENT_TYPES, EventType("session.message", ...)),
+                    (SKILLS, Skill("review", ...)),
+                ]
+
+        A value with a ``name`` or a ``uri`` is contributed under it. A point
+        no loaded extension opened is refused when a server is built: what
+        was declared is served, or the host says why not.
+        """
         return ()
 
     # --- OAuth (`reactor_mcp_server.oauth`) ----------------------------------
@@ -201,6 +238,20 @@ class McpExtension:
             contributions.contribute(TOKEN_VERIFIERS, verifier)
         for admission in self.admissions():
             contributions.contribute(ADMISSIONS, admission)
+        for extension in self.protocol_extensions():
+            contributions.contribute(
+                PROTOCOL_EXTENSIONS,
+                extension,
+                contribution_id=getattr(extension, "identifier", None) or None,
+            )
+        for route in self.routes():
+            contributions.contribute(ROUTES, route)
+        for point, value in self.contributions():
+            contributions.contribute(
+                point,
+                value,
+                contribution_id=getattr(value, "name", None) or getattr(value, "uri", None),
+            )
 
 
 def manifest_of(extension: McpExtension) -> PluginManifest:
@@ -209,7 +260,12 @@ def manifest_of(extension: McpExtension) -> PluginManifest:
     A host drawing the plugin graph should see that this plugin speaks MCP
     without having to run it, and the manifest is what it reads.
     """
-    manifest = extension.manifest()
+    return with_points(extension.manifest())
+
+
+def with_points(manifest: PluginManifest) -> PluginManifest:
+    """A manifest with the server's own points declared on it, beside the
+    ones the plugin opened itself."""
     points = list(
         dict.fromkeys(
             [
@@ -221,14 +277,23 @@ def manifest_of(extension: McpExtension) -> PluginManifest:
                 PROTECTED_RESOURCES.id,
                 TOKEN_VERIFIERS.id,
                 ADMISSIONS.id,
+                PROTOCOL_EXTENSIONS.id,
+                ROUTES.id,
             ]
         )
     )
     return replace(manifest, contribution_points=points)
 
 
-def load_extensions(names: Iterable[str] | None = None) -> list[McpExtension]:
+def load_extensions(
+    names: Iterable[str] | None = None,
+) -> list[Union[McpExtension, ReactorExtension]]:
     """Every MCP extension installed, or only the ones named.
+
+    An entry point answers a plugin (:class:`McpExtension`) or a reactor
+    extension grouping several (:class:`reactor.ReactorExtension`, whose
+    plugins are :class:`McpExtension`); a host takes either
+    (:meth:`~reactor_mcp_server.server.McpHost.add`).
 
     Sorted by entry-point name, so a server built twice on the same machines
     is built the same way. Order is not what decides whether one extension can
@@ -245,7 +310,7 @@ def load_extensions(names: Iterable[str] | None = None) -> list[McpExtension]:
     from reactor_mcp_server.points import ENTRY_POINT_GROUP  # noqa: PLC0415
 
     wanted = {name for name in (names or ()) if name}
-    found: list[McpExtension] = []
+    found: list[Union[McpExtension, ReactorExtension]] = []
     try:
         entry_points = metadata.entry_points(group=ENTRY_POINT_GROUP)
     except TypeError:  # pragma: no cover - Python < 3.10
@@ -259,9 +324,9 @@ def load_extensions(names: Iterable[str] | None = None) -> list[McpExtension]:
         except Exception:  # noqa: BLE001 - one plugin never breaks the rest
             logger.exception("MCP extension '%s' could not be loaded", entry_point.name)
             continue
-        if not isinstance(extension, McpExtension):
+        if not isinstance(extension, (McpExtension, ReactorExtension)):
             logger.error(
-                "MCP extension '%s' is not an McpExtension: %r",
+                "MCP extension '%s' is neither an McpExtension nor a ReactorExtension: %r",
                 entry_point.name,
                 extension,
             )

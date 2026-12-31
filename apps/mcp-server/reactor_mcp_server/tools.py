@@ -59,11 +59,27 @@ class ToolSpec:
     #: toolset's are required with them. Not consulted where nothing
     #: authenticates the caller — stdio, a server without OAuth.
     scopes: tuple[str, ...] = ()
+    #: Whether a call of this tool may outlive its request, as a task:
+    #: ``"optional"`` (a client that speaks tasks gets one, any other the
+    #: plain call) or ``"required"`` (only as a task). Honoured by the tasks
+    #: extension (:mod:`reactor_mcp_server.extensions.tasks`); a host that
+    #: did not load it refuses to build a server with such a tool.
+    task: Optional[str] = None
+    #: The ``ui://`` resource a host renders for this tool (MCP Apps).
+    #: Honoured by the apps extension (:mod:`reactor_mcp_server.extensions.apps`),
+    #: refused at build without it. The tool still answers text.
+    ui: str = ""
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("A tool needs a name")
         object.__setattr__(self, "scopes", tuple(self.scopes))
+        if self.task not in (None, "optional", "required"):
+            raise ValueError(
+                f"Tool {self.name}: task is 'optional', 'required' or None, not {self.task!r}"
+            )
+        if self.ui and not self.ui.startswith("ui://"):
+            raise ValueError(f"Tool {self.name}: ui is a ui:// URI, not {self.ui!r}")
         if not callable(self.handler):
             raise ValueError(f"Tool {self.name} has no callable handler")
 
@@ -143,6 +159,8 @@ def tool(
     toolset: str = "",
     meta: Optional[dict[str, Any]] = None,
     scopes: Iterable[str] = (),
+    task: Optional[str] = None,
+    ui: str = "",
 ) -> Callable[[Handler], Handler]:
     """Mark a function as a tool this extension offers.
 
@@ -153,6 +171,11 @@ def tool(
         @tool(title="Launch Sandbox")
         async def launch_sandbox(sandbox_name: str) -> dict:
             \"\"\"Launch a sandbox for this session to run code in.\"\"\"
+
+    ``task="optional"`` or ``"required"`` lets a call outlive its request
+    (the tasks extension), and ``ui="ui://…"`` names the page a host renders
+    for the tool (the apps extension); a host builds a server with such a
+    tool only when the extension that honours it is loaded.
 
     The spec is attached to the function, and
     :meth:`~reactor_mcp_server.extension.McpExtension.tools` collects it.
@@ -168,6 +191,8 @@ def tool(
             toolset=toolset,
             meta=dict(meta or {}),
             scopes=tuple(scopes),
+            task=task,
+            ui=ui,
         )
         setattr(handler, "__mcp_tool__", spec)
         return handler

@@ -45,6 +45,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route, request_response
 
 from reactor_mcp_server.oauth import AUTHORIZATION
+from reactor_mcp_server.points import ROUTES
 from reactor_mcp_server.server import McpHost
 from reactor_mcp_server.toolsets import (
     Selection,
@@ -280,6 +281,10 @@ def create_mcp_app(
     is read here, once: an extension held back by an activation event
     contributes its OAuth too late to be served.
 
+    Routes the plugins contributed
+    (:data:`~reactor_mcp_server.points.ROUTES`, a server card) are served
+    open, before the endpoint.
+
     `cors` is for a deployment browsers call: the options of Starlette's
     ``CORSMiddleware`` (``allow_origins`` at least; the protocol's methods
     and any request header are allowed unless it says otherwise), applied
@@ -290,6 +295,9 @@ def create_mcp_app(
     guard and answers neither.
     """
     oauth = host.oauth()
+    # What was declared and cannot be served — a task tool without the tasks
+    # extension — stops the deployment here, not at its first request.
+    host.check()
     router = ToolsetRouter(
         host,
         path=path,
@@ -330,6 +338,10 @@ def create_mcp_app(
         served = ChallengeMiddleware(
             RequireBearer(router, oauth, declared_scopes=declared_scopes), oauth.resource
         )
+    # What the plugins serve beside the endpoint (a server card): open, as
+    # the documents a client reads before it has a token are.
+    for contribution in host.platform.get_contributions(ROUTES):
+        routes.extend(contribution.value(host, path))
     if toolsets_route:
         described: Any = toolsets
         if oauth is not None and not public_toolsets:
