@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "datalayer_reactor>=1.5.13",
-    "mcp>=2,<3",
+    "mcp>=2.4.1,<3",
     "starlette",
 ]
 
@@ -41,6 +41,9 @@ reactor-mcp-server = "reactor_mcp_server.__main__:main"
 # An MCP extension is discovered here. One group, so a distribution that
 # carries several extensions lists them all and a host loads them by name.
 [project.entry-points."reactor.mcp.extensions"]
+# The MCP extensions this package ships, each a reactor extension a host
+# loads by name (`load_extensions(["mcp-tasks", ...])`).
+mcp-tasks = "reactor_mcp_server.extensions.tasks:extension"
 
 [project.urls]
 Homepage = "https://datalayer.ai"

@@ -1,0 +1,921 @@
+# Copyright (c) 2026-Present Datalayer, Inc.
+#
+# BSD 3-Clause License
+
+"""Tasks: a call whose answer outlives the request that asked for it.
+
+The MCP Tasks extension (``io.modelcontextprotocol/tasks``), as a reactor
+extension. A host that loads it honours ``@tool(task="optional")`` and
+``@tool(task="required")``: the call answers a **task** at once, the work goes
+on, and the client asks for the outcome whenever it likes — from another
+connection, after a reconnect, from a server that keeps no session.
+
+Both shapes of the protocol are spoken, and a client gets the one it asked in:
+
+* **the extension** (revision 2026-07-28): the client declares the extension,
+  the *server* decides, ``tools/call`` answers ``resultType: "task"``,
+  ``tasks/get`` carries the ``result`` or the ``error``, ``tasks/update``
+  answers the ``inputRequests``, ``tasks/cancel`` is acknowledged;
+* **specification 2025-11-25**: the *client* asks with a ``task`` object in
+  the request, ``tools/list`` says which tools take one
+  (``execution.taskSupport``), and ``tasks/get``, ``tasks/result`` (which
+  waits for the end), ``tasks/list`` and ``tasks/cancel`` are served.
+
+Four rules, and most of the code is one of them.
+
+**Never a task to a client that did not ask.** A client that declared nothing
+gets the plain call of an ``optional`` tool, and a refusal of a ``required``
+one. A task handed to a client that does not know what one is would be read
+as the tool's output.
+
+**A task belongs to whoever created it.** The record keeps the principal
+(subject, client, tenant) of the verified token at creation and the scopes
+its tool required. Every ``tasks/*`` call from anybody else answers "no such
+task" — the answer for one that never existed.
+
+**A failure is a failed task, not an empty one**, and **an expired task is
+gone, not empty**.
+
+**Nothing is bound to a connection.** The record is found by its id and its
+principal; the work runs in this process, and its record lives in a
+:class:`TaskStore` a server may put elsewhere
+(:data:`TASK_STORES`).
+
+@module reactor_mcp_server.extensions.tasks
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import hashlib
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence
+
+from mcp.server.extension import Extension, MethodBinding
+from mcp.server.mcpserver import MCPServer, require_client_extension
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    METHOD_NOT_FOUND,
+    CancelTaskRequestParams,
+    GetTaskPayloadRequestParams,
+    GetTaskRequestParams,
+    PaginatedRequestParams,
+    RequestParams,
+)
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+from pydantic import BaseModel
+from reactor import ExtensionManifest, PluginManifest, ReactorExtension, define_contribution_point
+
+from reactor_mcp_server.extension import McpExtension
+from reactor_mcp_server.oauth import current_access_token
+from reactor_mcp_server.points import on_protocol
+from reactor_mcp_server.protocol import (
+    Principal,
+    ProtocolBuild,
+    ProtocolExtension,
+    client_supports,
+    current_principal,
+)
+
+logger = logging.getLogger(__name__)
+
+#: The extension identifier.
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+
+#: Where a server says where its tasks are kept: one :class:`TaskStore`.
+#: Nothing contributed keeps them in this process (:class:`MemoryTaskStore`).
+TASK_STORES = define_contribution_point("mcp.tasks.stores")
+
+#: The statuses from which nothing more happens.
+TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+#: Where a client puts a key that makes a retried ``tools/call`` one task.
+IDEMPOTENCY_KEY_META = "io.datalayer/idempotency-key"
+
+#: How a message is tied to a task in specification 2025-11-25.
+RELATED_TASK_META = "io.modelcontextprotocol/related-task"
+
+_MODERN = frozenset(MODERN_PROTOCOL_VERSIONS)
+_HANDSHAKE = frozenset(HANDSHAKE_PROTOCOL_VERSIONS)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+# --- The record, and where it is kept ---------------------------------------
+
+
+@dataclass
+class TaskRecord:
+    """One task, as a store keeps it. Plain data: a store may write it
+    anywhere."""
+
+    task_id: str
+    #: Who created it. Nobody else is ever told it exists.
+    owner: Principal = field(default_factory=Principal)
+    tool: str = ""
+    status: str = "working"
+    status_message: Optional[str] = None
+    created_at: str = field(default_factory=_now)
+    last_updated_at: str = field(default_factory=_now)
+    #: Milliseconds the task is kept after its work ended; ``None``: no limit.
+    ttl_ms: Optional[int] = None
+    #: What the call answered, as the wire carries it (a ``CallToolResult``).
+    result: Optional[dict[str, Any]] = None
+    #: Why it failed: a JSON-RPC error object (``code``, ``message``, ``data``).
+    error: Optional[dict[str, Any]] = None
+    #: What the task asks while ``input_required``, by key.
+    input_requests: dict[str, Any] = field(default_factory=dict)
+    #: Who must answer them, when it is not the owner.
+    answerer: Optional[Principal] = None
+    #: The scopes the tool required at creation; a reader still holds them.
+    scopes: tuple[str, ...] = ()
+    #: What the client called this call, so a retry is one task.
+    idempotency_key: str = ""
+    #: A digest of the call the key was used for.
+    request_hash: str = ""
+    #: What the work produced so far (:meth:`Task.partial`); the result of a
+    #: task cancelled before it returned.
+    partial: Optional[dict[str, Any]] = None
+    #: Monotonic seconds at the end of the work, for expiry.
+    finished_at: Optional[float] = None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in TERMINAL_STATUSES
+
+    def expired(self, now: Optional[float] = None) -> bool:
+        """Past its retention: counted from the end of the work, so a task is
+        never dropped while it runs nor in the instant it ends."""
+        if self.ttl_ms is None or self.finished_at is None:
+            return False
+        moment = time.monotonic() if now is None else now
+        return (moment - self.finished_at) * 1000 >= self.ttl_ms
+
+
+class TaskStore(Protocol):
+    """Where tasks live between the call that made one and the calls that
+    read it. Every method is bounded: by a key, or by a limit."""
+
+    async def create(self, record: TaskRecord) -> TaskRecord:
+        """Keep a new task. Raises :class:`TaskLimitReached` when its owner
+        may hold no more."""
+        ...
+
+    async def get(self, task_id: str) -> Optional[TaskRecord]:
+        """The task, or ``None`` for one unknown or expired."""
+        ...
+
+    async def update(self, task_id: str, **changes: Any) -> Optional[TaskRecord]:
+        """Change a task and answer it. A terminal task keeps its status,
+        result and error: the first ending is the ending."""
+        ...
+
+    async def list(self, owner: Principal, *, limit: int) -> list[TaskRecord]:
+        """The live tasks of one principal, newest first, `limit` at most."""
+        ...
+
+    async def find_by_key(self, key: str, owner: Principal) -> Optional[TaskRecord]:
+        """The task a call of this principal under this idempotency key made."""
+        ...
+
+    async def wait(self, task_id: str, timeout: float) -> Optional[TaskRecord]:
+        """The task once it is terminal, or as it is after `timeout` seconds.
+        A wait, not a poll: woken by the update that ends the task."""
+        ...
+
+
+class TaskLimitReached(Exception):
+    """A principal holds as many running tasks as the store keeps for one."""
+
+
+class MemoryTaskStore:
+    """Tasks in this process.
+
+    Indexed by id and by principal, so no call walks every task: a read is a
+    lookup, a list is one principal's own. Expiry is applied when a principal's
+    tasks are touched, not on a timer. A principal holds `max_per_owner` at
+    most: its ended tasks are dropped oldest first to make room, and when all
+    of them are still running the next one is refused.
+    """
+
+    def __init__(self, *, max_per_owner: int = 1000) -> None:
+        self._tasks: dict[str, TaskRecord] = {}
+        self._owned: dict[str, dict[str, None]] = {}
+        self._keys: dict[tuple[str, str], str] = {}
+        self._ended: dict[str, asyncio.Event] = {}
+        self._max = max_per_owner
+
+    def _drop(self, record: TaskRecord) -> None:
+        self._tasks.pop(record.task_id, None)
+        self._ended.pop(record.task_id, None)
+        owned = self._owned.get(record.owner.key)
+        if owned is not None:
+            owned.pop(record.task_id, None)
+            if not owned:
+                del self._owned[record.owner.key]
+        if record.idempotency_key:
+            self._keys.pop((record.owner.key, record.idempotency_key), None)
+
+    def _live(self, task_id: Optional[str]) -> Optional[TaskRecord]:
+        record = self._tasks.get(task_id) if task_id else None
+        if record is not None and record.expired():
+            self._drop(record)
+            return None
+        return record
+
+    async def create(self, record: TaskRecord) -> TaskRecord:
+        owned = self._owned.setdefault(record.owner.key, {})
+        if len(owned) >= self._max:
+            now = time.monotonic()
+            ended = [self._tasks[task_id] for task_id in owned if self._tasks[task_id].is_terminal]
+            # The expired first, then the oldest ended: insertion order.
+            ended.sort(key=lambda item: not item.expired(now))
+            for stale in ended[: len(owned) - self._max + 1]:
+                self._drop(stale)
+            owned = self._owned.setdefault(record.owner.key, {})
+            if len(owned) >= self._max:
+                raise TaskLimitReached(
+                    f"{self._max} tasks are running for this caller; wait for one to end"
+                )
+        self._tasks[record.task_id] = record
+        owned[record.task_id] = None
+        self._ended[record.task_id] = asyncio.Event()
+        if record.idempotency_key:
+            self._keys[(record.owner.key, record.idempotency_key)] = record.task_id
+        return record
+
+    async def get(self, task_id: str) -> Optional[TaskRecord]:
+        return self._live(task_id)
+
+    async def update(self, task_id: str, **changes: Any) -> Optional[TaskRecord]:
+        record = self._tasks.get(task_id)
+        if record is None:
+            return None
+        if record.is_terminal:
+            for name in ("status", "result", "error", "status_message"):
+                changes.pop(name, None)
+        for name, value in changes.items():
+            setattr(record, name, value)
+        if changes:
+            record.last_updated_at = _now()
+        if record.is_terminal and record.finished_at is None:
+            record.finished_at = time.monotonic()
+            ended = self._ended.get(task_id)
+            if ended is not None:
+                ended.set()
+        return record
+
+    async def list(self, owner: Principal, *, limit: int) -> list[TaskRecord]:
+        found: list[TaskRecord] = []
+        for task_id in reversed(list(self._owned.get(owner.key, ()))):
+            record = self._live(task_id)
+            if record is not None:
+                found.append(record)
+                if len(found) >= limit:
+                    break
+        return found
+
+    async def find_by_key(self, key: str, owner: Principal) -> Optional[TaskRecord]:
+        return self._live(self._keys.get((owner.key, key))) if key else None
+
+    async def wait(self, task_id: str, timeout: float) -> Optional[TaskRecord]:
+        record = self._live(task_id)
+        ended = self._ended.get(task_id)
+        if record is None or record.is_terminal or ended is None:
+            return record
+        try:
+            await asyncio.wait_for(ended.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        return self._live(task_id)
+
+
+# --- What a tool handler holds ----------------------------------------------
+
+
+class Task:
+    """The task a tool handler is running as (:func:`current_task`).
+
+    A handler returns to complete and raises to fail, as any tool does. This
+    is for the rest: say how far it is, ask for input, notice a cancellation.
+    """
+
+    def __init__(self, record: TaskRecord, store: TaskStore) -> None:
+        self.task_id = record.task_id
+        self.owner = record.owner
+        self._store = store
+        self._cancelled = asyncio.Event()
+        self._stops: list[Callable[[], Any]] = []
+        self._answers: Optional[asyncio.Future[dict[str, Any]]] = None
+        self._outstanding: dict[str, Any] = {}
+        self._given: dict[str, Any] = {}
+        #: Set by :meth:`complete` and :meth:`fail`: the ending, said early.
+        self._ending: Optional[dict[str, Any]] = None
+        self._work: Optional[asyncio.Future[Any]] = None
+        self._cooperates = False
+
+    # -- cancellation ---------------------------------------------------------
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the client asked for the work to stop. A handler that reads
+        this is given a moment to end by itself before it is cancelled."""
+        self._cooperates = True
+        return self._cancelled.is_set()
+
+    async def wait_cancelled(self) -> None:
+        """Return when the client asks for the work to stop."""
+        self._cooperates = True
+        await self._cancelled.wait()
+
+    def on_cancel(self, stop: Callable[[], Any]) -> None:
+        """Say how to stop the work itself — interrupt a kernel, abort a job.
+
+        Cancelling the handler only stops the *wait* for the work. `stop`
+        (sync or async) is called first when the client cancels, and the
+        handler is then given a moment to hand back what the work produced.
+        Answering ``False`` says the work could not be stopped.
+        """
+        self._cooperates = True
+        self._stops.append(stop)
+
+    # -- progress -------------------------------------------------------------
+
+    async def status(self, message: str) -> None:
+        """Say where the work is (``statusMessage``)."""
+        await self._store.update(self.task_id, status_message=message)
+
+    async def partial(self, result: Any) -> None:
+        """Keep what the work produced so far. It becomes the result of a
+        task cancelled before its handler returned; a handler that returns
+        replaces it with the whole."""
+        await self._store.update(self.task_id, partial=_wire(result))
+
+    # -- input ----------------------------------------------------------------
+
+    async def require_input(
+        self,
+        requests: Mapping[str, Any],
+        *,
+        who: Optional[Principal] = None,
+        message: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Ask for input and wait for it: the task is ``input_required``
+        until every request is answered (``tasks/update``).
+
+        `requests` are the protocol's input requests by key (an elicitation,
+        a sampling request). `who` is the principal that must answer when it
+        is not the task's owner — an approval asked of somebody else; it may
+        read the task and answer it for as long as the input is required.
+        Answers the responses by key.
+        """
+        if not requests:
+            return {}
+        self._outstanding = dict(requests)
+        self._given = {}
+        self._answers = asyncio.get_running_loop().create_future()
+        await self._store.update(
+            self.task_id,
+            status="input_required",
+            status_message=message,
+            input_requests=dict(requests),
+            answerer=who,
+        )
+        try:
+            return await self._answers
+        finally:
+            self._answers = None
+            self._outstanding = {}
+            await self._store.update(
+                self.task_id, status="working", input_requests={}, answerer=None
+            )
+
+    def _answer(self, responses: Mapping[str, Any]) -> None:
+        """Take the responses to outstanding requests; unknown keys are
+        ignored. The handler goes on once nothing is outstanding."""
+        for key, value in responses.items():
+            if key in self._outstanding and key not in self._given:
+                self._given[key] = value
+        if (
+            self._answers is not None
+            and not self._answers.done()
+            and len(self._given) == len(self._outstanding)
+        ):
+            self._answers.set_result(dict(self._given))
+
+    # -- the ending, said early ----------------------------------------------
+
+    async def complete(self, result: Any) -> None:
+        """End the task now with `result`; what the handler does or returns
+        after this changes nothing a client reads."""
+        self._ending = {"status": "completed", "result": _wire(result)}
+        await self._store.update(self.task_id, **self._ending)
+
+    async def fail(self, message: str, *, code: int = INTERNAL_ERROR, data: Any = None) -> None:
+        """End the task now as failed, with a JSON-RPC error."""
+        error = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        self._ending = {"status": "failed", "error": error, "status_message": message[:200]}
+        await self._store.update(self.task_id, **self._ending)
+
+
+_CURRENT: contextvars.ContextVar[Optional[Task]] = contextvars.ContextVar(
+    "reactor_mcp_current_task", default=None
+)
+
+
+def current_task() -> Optional[Task]:
+    """The task this tool call is running as, or ``None`` for a plain call."""
+    return _CURRENT.get()
+
+
+def _wire(result: Any) -> Optional[dict[str, Any]]:
+    """A handler's result as the wire carries it."""
+    if result is None:
+        return None
+    if isinstance(result, BaseModel):
+        return result.model_dump(by_alias=True, mode="json", exclude_none=True)
+    if isinstance(result, Mapping):
+        return dict(result)
+    return {"content": [{"type": "text", "text": str(result)}]}
+
+
+# --- The protocol ------------------------------------------------------------
+
+
+class UpdateTaskRequestParams(RequestParams):
+    """``tasks/update``: the responses to a task's input requests."""
+
+    task_id: str
+    input_responses: dict[str, Any] = {}
+
+
+def _no_such_task(task_id: str) -> MCPError:
+    """The one answer for a task that never existed, one that expired and one
+    that is somebody else's."""
+    return MCPError(code=INVALID_PARAMS, message=f"No such task: {task_id}")
+
+
+def _request_hash(name: str, arguments: Any) -> str:
+    body = json.dumps(
+        {"name": name, "arguments": arguments or {}},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class TaskSettings:
+    """How a host's tasks behave."""
+
+    #: Kept this long after the work ended, when the client asks nothing.
+    default_ttl_ms: int = 15 * 60 * 1000
+    #: The most a client may ask for.
+    max_ttl_ms: int = 24 * 60 * 60 * 1000
+    #: What a client is told to wait between two ``tasks/get``.
+    poll_interval_ms: int = 1000
+    #: The longest ``tasks/result`` holds a request; the client asks again.
+    result_wait_seconds: float = 120.0
+    #: The moment a cancelled handler that cooperates is given to end.
+    cancel_grace_seconds: float = 2.0
+    #: How many tasks one page of ``tasks/list`` carries.
+    list_page: int = 50
+
+    def ttl(self, asked: Any) -> int:
+        try:
+            value = int(asked)
+        except (TypeError, ValueError):
+            return self.default_ttl_ms
+        return min(value, self.max_ttl_ms) if value > 0 else self.default_ttl_ms
+
+
+class TasksProtocol(ProtocolExtension):
+    """The tasks extension on a host: one store, the work in flight, and an
+    SDK extension per built server."""
+
+    identifier = TASKS_EXTENSION
+    tool_fields = frozenset({"task"})
+
+    def __init__(self, settings: Optional[TaskSettings] = None) -> None:
+        self.settings = settings or TaskSettings()
+        self._memory: Optional[MemoryTaskStore] = None
+        #: The handles of the tasks whose work runs in this process.
+        self.running: dict[str, Task] = {}
+
+    def store(self, build: ProtocolBuild) -> TaskStore:
+        """The store a server's plugin contributed, or this process's own."""
+        stores = build.values(TASK_STORES)
+        if len(stores) > 1:
+            raise ValueError(f"{len(stores)} task stores were contributed: a host keeps one")
+        if stores:
+            return stores[0]
+        if self._memory is None:
+            self._memory = MemoryTaskStore()
+        return self._memory
+
+    def extension(self, build: ProtocolBuild) -> Extension:
+        modes = {spec.name: spec.task for spec in build.tools if spec.task}
+        scopes = build.host._scopes(build.tools, build.tenant_id) if modes else {}  # noqa: SLF001
+        return _Tasks(self, self.store(build), modes, scopes, build.tenant_id)
+
+    def on_server(
+        self, server: MCPServer, build: ProtocolBuild, extension: Optional[Extension]
+    ) -> None:
+        if isinstance(extension, _Tasks):
+            server.middleware.append(extension.handshake_era)
+
+    def capabilities(self, build: ProtocolBuild) -> Mapping[str, Any]:
+        return {"tasks": _TASKS_2025}
+
+
+#: The capability specification 2025-11-25 names tasks with.
+_TASKS_2025: dict[str, Any] = {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}
+
+
+class _Tasks(Extension):
+    """The SDK extension of one built server: ``tasks/*`` and the interception
+    of ``tools/call``. Which tools are tasks and which scopes they require
+    were decided when the server was built."""
+
+    identifier = TASKS_EXTENSION
+
+    def __init__(
+        self,
+        protocol: TasksProtocol,
+        store: TaskStore,
+        modes: Mapping[str, Optional[str]],
+        scopes: Mapping[str, tuple[str, ...]],
+        tenant_id: Optional[str],
+    ) -> None:
+        self._protocol = protocol
+        self._store = store
+        self._modes = dict(modes)
+        self._scopes = dict(scopes)
+        self._tenant = tenant_id
+        self._settings = protocol.settings
+
+    def methods(self) -> Sequence[MethodBinding]:
+        return (
+            MethodBinding("tasks/get", GetTaskRequestParams, self._get),
+            MethodBinding("tasks/cancel", CancelTaskRequestParams, self._cancel),
+            MethodBinding("tasks/update", UpdateTaskRequestParams, self._update),
+            # The two specification 2025-11-25 has and the extension dropped.
+            MethodBinding("tasks/result", GetTaskPayloadRequestParams, self._result, _HANDSHAKE),
+            MethodBinding("tasks/list", PaginatedRequestParams, self._list, _HANDSHAKE),
+        )
+
+    # -- who may see a task ---------------------------------------------------
+
+    def _holds(self, record: TaskRecord) -> bool:
+        if not record.scopes:
+            return True
+        token = current_access_token()
+        return token is not None and set(record.scopes) <= set(token.scopes)
+
+    async def _visible(self, task_id: str, *, to_answer: bool = False) -> TaskRecord:
+        """The task, for its owner — or, while it asks for input, for the
+        principal it asks. "No such task" for anybody else."""
+        record = await self._store.get(task_id)
+        if record is not None:
+            caller = current_principal(self._tenant)
+            if caller == record.owner and self._holds(record):
+                return record
+            if to_answer and record.status == "input_required" and caller == record.answerer:
+                return record
+        raise _no_such_task(task_id)
+
+    # -- the shapes -----------------------------------------------------------
+
+    def _task_2025(self, record: TaskRecord) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "taskId": record.task_id,
+            "status": record.status,
+            "createdAt": record.created_at,
+            "lastUpdatedAt": record.last_updated_at,
+            "ttl": record.ttl_ms,
+        }
+        if record.status_message:
+            task["statusMessage"] = record.status_message
+        if not record.is_terminal:
+            task["pollInterval"] = self._settings.poll_interval_ms
+        return task
+
+    def _task(self, record: TaskRecord) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "taskId": record.task_id,
+            "status": record.status,
+            "createdAt": record.created_at,
+            "lastUpdatedAt": record.last_updated_at,
+            "ttlMs": record.ttl_ms,
+        }
+        if record.status_message:
+            task["statusMessage"] = record.status_message
+        if not record.is_terminal:
+            task["pollIntervalMs"] = self._settings.poll_interval_ms
+        return task
+
+    def _detailed(self, record: TaskRecord) -> dict[str, Any]:
+        task = self._task(record)
+        if record.status == "input_required":
+            task["inputRequests"] = record.input_requests
+        elif record.status == "failed":
+            task["error"] = record.error or {"code": INTERNAL_ERROR, "message": "the task failed"}
+        elif record.result is not None:
+            # Completed — or cancelled after it produced something.
+            task["result"] = record.result
+        elif record.status == "completed":
+            task["result"] = {}
+        return task
+
+    # -- tasks/* --------------------------------------------------------------
+
+    async def _get(self, ctx: Any, params: Any) -> dict[str, Any]:
+        record = await self._visible(params.task_id, to_answer=True)
+        if ctx.protocol_version in _MODERN:
+            return {"resultType": "complete", **self._detailed(record)}
+        return self._task_2025(record)
+
+    async def _update(self, ctx: Any, params: Any) -> dict[str, Any]:
+        record = await self._visible(params.task_id, to_answer=True)
+        running = self._protocol.running.get(record.task_id)
+        if running is not None and record.status == "input_required":
+            running._answer(params.input_responses)  # noqa: SLF001
+        # Acknowledged whatever it carried: responses to requests no longer
+        # outstanding are ignored, as the extension says.
+        return {}
+
+    async def _cancel(self, ctx: Any, params: Any) -> dict[str, Any]:
+        record = await self._visible(params.task_id)
+        if not record.is_terminal:
+            record = await self._stop(record)
+        if ctx.protocol_version in _MODERN:
+            return {}
+        return self._task_2025(record)
+
+    async def _stop(self, record: TaskRecord) -> TaskRecord:
+        """Stop the work, then the wait for it; the task ends as the work
+        ended — ``cancelled``, or what it had time to become."""
+        running = self._protocol.running.get(record.task_id)
+        if running is None or running._work is None:  # noqa: SLF001
+            # Its work is not in this process: the record is all there is.
+            return await self._store.update(
+                record.task_id, status="cancelled", status_message="cancelled by the client"
+            ) or record
+        running._cancelled.set()  # noqa: SLF001
+        stopped = True
+        for stop in running._stops:  # noqa: SLF001
+            try:
+                outcome = stop()
+                if hasattr(outcome, "__await__"):
+                    outcome = await outcome
+                stopped = stopped and outcome is not False
+            except Exception:  # noqa: BLE001 - the cancellation goes on
+                stopped = False
+                logger.exception("Task %s could not be stopped", record.task_id)
+        work = running._work  # noqa: SLF001
+        if running._cooperates and stopped:  # noqa: SLF001
+            # The moment a handler needs to hand back what the work produced.
+            await asyncio.wait([work], timeout=self._settings.cancel_grace_seconds)
+        if not work.done():
+            work.cancel()
+            await asyncio.wait([work], timeout=self._settings.cancel_grace_seconds)
+        return await self._store.get(record.task_id) or record
+
+    async def _result(self, ctx: Any, params: Any) -> dict[str, Any]:
+        record = await self._visible(params.task_id)
+        if not record.is_terminal:
+            waited = await self._store.wait(record.task_id, self._settings.result_wait_seconds)
+            if waited is None:
+                raise _no_such_task(params.task_id)
+            record = waited
+        if not record.is_terminal:
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message=f"Task {record.task_id} is {record.status}: ask again",
+            )
+        related = {RELATED_TASK_META: {"taskId": record.task_id}}
+        if record.result is not None:
+            return {**record.result, "_meta": {**(record.result.get("_meta") or {}), **related}}
+        if record.status == "failed":
+            error = record.error or {"code": INTERNAL_ERROR, "message": "the task failed"}
+            raise MCPError(
+                code=error.get("code", INTERNAL_ERROR),
+                message=error.get("message", "the task failed"),
+                data=error.get("data"),
+            )
+        if record.status == "cancelled":
+            raise MCPError(code=INVALID_PARAMS, message=f"Task {record.task_id} was cancelled")
+        return {"content": [], "_meta": related}
+
+    async def _list(self, ctx: Any, params: Any) -> dict[str, Any]:
+        page = self._settings.list_page
+        cursor = getattr(params, "cursor", None)
+        try:
+            start = int(cursor) if cursor else 0
+        except ValueError:
+            start = -1
+        if start < 0:
+            raise MCPError(code=INVALID_PARAMS, message=f"Not a cursor of this server: {cursor!r}")
+        records = await self._store.list(current_principal(self._tenant), limit=start + page + 1)
+        answer: dict[str, Any] = {
+            "tasks": [
+                self._task_2025(record)
+                for record in records[start : start + page]
+                if self._holds(record)
+            ]
+        }
+        if len(records) > start + page:
+            answer["nextCursor"] = str(start + page)
+        return answer
+
+    # -- creating one ---------------------------------------------------------
+
+    async def intercept_tool_call(self, params: Any, ctx: Any, call_next: Any) -> Any:
+        """The extension's shape: the client declared it, the server decides.
+
+        A connection of an earlier revision is never answered here — its
+        ``task`` object was read above the handler, by :meth:`handshake_era`.
+        """
+        mode = self._modes.get(params.name)
+        if mode is None or ctx.protocol_version not in _MODERN or _CURRENT.get() is not None:
+            return await call_next(ctx)
+        if not client_supports(ctx, TASKS_EXTENSION):
+            if mode == "required":
+                require_client_extension(ctx, TASKS_EXTENSION)
+            return await call_next(ctx)
+
+        async def work() -> Any:
+            return _wire(await call_next(ctx))
+
+        record = await self._create(params.name, params.arguments, params.meta, None, work)
+        return {"resultType": "task", **self._task(record)}
+
+    async def handshake_era(self, ctx: Any, call_next: Any) -> Any:
+        """Specification 2025-11-25, where the SDK's interception cannot
+        answer: the ``task`` object of a ``tools/call`` and ``execution`` in
+        ``tools/list``. (The ``tasks`` capability of ``initialize`` is the
+        host's to add, from :meth:`TasksProtocol.capabilities`.)"""
+        method = ctx.method
+        if method == "tools/call" and ctx.protocol_version in _HANDSHAKE and ctx.request_id is not None:
+            params = ctx.params or {}
+            name = params.get("name")
+            mode = self._modes.get(name)
+            asked = params.get("task")
+            if asked is None:
+                if mode == "required":
+                    raise MCPError(
+                        code=METHOD_NOT_FOUND, message=f"Tool {name} is called as a task"
+                    )
+                return await call_next(ctx)
+            if mode is None:
+                raise MCPError(code=METHOD_NOT_FOUND, message=f"Tool {name} takes no task")
+
+            async def work() -> Any:
+                return await call_next(ctx)
+
+            ttl = asked.get("ttl") if isinstance(asked, Mapping) else None
+            record = await self._create(name, params.get("arguments"), params.get("_meta"), ttl, work)
+            return {"task": self._task_2025(record)}
+        result = await call_next(ctx)
+        if not isinstance(result, dict):
+            return result
+        if method == "tools/list" and ctx.protocol_version in _HANDSHAKE and self._modes:
+            for listed in result.get("tools") or ():
+                mode = self._modes.get(listed.get("name"))
+                if mode:
+                    listed["execution"] = {"taskSupport": mode}
+        return result
+
+    async def _create(
+        self,
+        name: str,
+        arguments: Any,
+        meta: Any,
+        ttl: Any,
+        work: Callable[[], Awaitable[Any]],
+    ) -> TaskRecord:
+        owner = current_principal(self._tenant)
+        key = str((meta or {}).get(IDEMPOTENCY_KEY_META) or "") if isinstance(meta, Mapping) else ""
+        digest = _request_hash(name, arguments)
+        if key:
+            existing = await self._store.find_by_key(key, owner)
+            if existing is not None:
+                if existing.request_hash != digest:
+                    raise MCPError(
+                        code=INVALID_PARAMS,
+                        message=(
+                            f"The idempotency key {key!r} was used for another call "
+                            f"({existing.tool}): use a new key, or repeat that call"
+                        ),
+                    )
+                return existing
+        record = TaskRecord(
+            task_id=f"tsk_{uuid.uuid4().hex}",
+            owner=owner,
+            tool=name,
+            ttl_ms=self._settings.ttl(ttl),
+            scopes=self._scopes.get(name, ()),
+            idempotency_key=key,
+            request_hash=digest,
+        )
+        try:
+            # Kept before it is answered: a task a client holds exists.
+            await self._store.create(record)
+        except TaskLimitReached as error:
+            raise MCPError(code=INVALID_PARAMS, message=str(error)) from None
+        handle = Task(record, self._store)
+        self._protocol.running[record.task_id] = handle
+        handle._work = asyncio.ensure_future(self._run(handle, work))  # noqa: SLF001
+        return replace(record)
+
+    async def _run(self, handle: Task, work: Callable[[], Awaitable[Any]]) -> None:
+        """The work, and every way it can end recorded. Nothing but a
+        cancellation leaves here: this runs detached."""
+        task_id = handle.task_id
+        _CURRENT.set(handle)
+        try:
+            result = await work()
+        except asyncio.CancelledError:
+            record = await self._store.get(task_id)
+            changes: dict[str, Any] = {"status": "cancelled"}
+            if record is not None and record.partial is not None:
+                changes["result"] = record.partial
+            await self._store.update(
+                task_id, status_message="cancelled by the client", **changes
+            )
+            raise
+        except MCPError as error:
+            failure: dict[str, Any] = {"code": error.error.code, "message": error.error.message}
+            if error.error.data is not None:
+                failure["data"] = error.error.data
+            await self._store.update(
+                task_id, status="failed", error=failure, status_message=error.error.message[:200]
+            )
+        except Exception as error:  # noqa: BLE001 - every failure is a failed task
+            logger.exception("Task %s failed", task_id)
+            await self._store.update(
+                task_id,
+                status="failed",
+                error={"code": INTERNAL_ERROR, "message": f"{type(error).__name__}: {error}"},
+                status_message=str(error)[:200],
+            )
+        else:
+            if handle._ending is None:  # noqa: SLF001
+                await self._store.update(task_id, status="completed", result=_wire(result) or {})
+        finally:
+            self._protocol.running.pop(task_id, None)
+
+
+# --- The reactor extension ---------------------------------------------------
+
+
+class TasksPlugin(McpExtension):
+    """The plugin that makes a host speak tasks."""
+
+    def __init__(self, settings: Optional[TaskSettings] = None) -> None:
+        self.protocol = TasksProtocol(settings)
+
+    def manifest(self) -> PluginManifest:
+        from reactor_mcp_server import __version__  # noqa: PLC0415
+
+        return PluginManifest(
+            name="mcp-tasks",
+            version=__version__,
+            display_name="MCP Tasks",
+            description="Tool calls that outlive their request (io.modelcontextprotocol/tasks)",
+            activation_events=[on_protocol()],
+            contribution_points=[TASK_STORES.id],
+        )
+
+    def toolsets(self) -> Sequence[Any]:
+        return ()
+
+    def protocol_extensions(self) -> Sequence[Any]:
+        return (self.protocol,)
+
+
+def extension(settings: Optional[TaskSettings] = None) -> ReactorExtension:
+    """The Tasks extension, for ``McpHost.add`` and the entry point
+    ``reactor.mcp.extensions``."""
+    plugin = TasksPlugin(settings)
+    return ReactorExtension(
+        manifest=ExtensionManifest(
+            name="mcp-tasks",
+            display_name="MCP Tasks",
+            description="Tool calls that outlive their request",
+        ),
+        plugins=[(plugin.manifest(), plugin)],
+    )

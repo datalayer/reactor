@@ -617,9 +617,12 @@ class McpHost:
         put_on_server(server, specs)
         for protocol, extension in made:
             protocol.on_server(server, being_built, extension)
-        described = _protocol(server, protocols, extensions, being_built)
-        if extensions:
-            server.middleware.append(_OnInitialize(described["capabilities"]))
+        earlier: dict[str, Any] = {}
+        for protocol in protocols:
+            earlier.update(protocol.capabilities(being_built))
+        if earlier:
+            server.middleware.append(_OnInitialize(earlier))
+        described = _protocol(server, protocols, extensions, being_built, earlier)
         # Resources, prompts and `on_server` belong to the selection the way
         # tools do: an extension whose toolset is not active — or that was
         # woken by some other client's URL — puts nothing on this server.
@@ -712,23 +715,24 @@ def _protocol(
     protocols: Sequence[ProtocolExtension],
     extensions: Sequence[Extension],
     build: ProtocolBuild,
+    earlier: Mapping[str, Any],
 ) -> dict[str, Any]:
     """What a built server speaks: the answer of `describe_protocol`."""
-    # What the SDK itself answers `server/discover` and `initialize` with,
-    # asked of the server rather than written again here.
-    capabilities = server._lowlevel_server.get_capabilities(  # noqa: SLF001
-        protocol_version=MODERN_PROTOCOL_VERSIONS[-1]
-    ).model_dump(by_alias=True, exclude_none=True, mode="json")
-    advertised = capabilities.get("extensions") or {}
+    advertised = dict(server.extensions)
     missing = [item.identifier for item in extensions if item.identifier not in advertised]
     if missing:
         raise ValueError(
             f"The server factory made a server without {', '.join(missing)}: pass the "
             "extensions it is given to MCPServer(extensions=…)"
         )
+    # What the SDK itself answers `server/discover` with, asked of the server
+    # rather than written again here.
+    capabilities = server._lowlevel_server.get_capabilities(  # noqa: SLF001
+        protocol_version=MODERN_PROTOCOL_VERSIONS[-1]
+    ).model_dump(by_alias=True, exclude_none=True, mode="json")
+    capabilities.update(earlier)
     info: dict[str, Any] = {}
     for protocol in protocols:
-        capabilities.update(protocol.capabilities(build))
         card = protocol.card(build)
         if card:
             info[protocol.identifier] = dict(card)
@@ -740,27 +744,22 @@ def _protocol(
         "instructions": server.instructions,
         "protocolVersions": [*HANDSHAKE_PROTOCOL_VERSIONS, *MODERN_PROTOCOL_VERSIONS],
         "capabilities": capabilities,
-        "extensions": advertised,
+        "extensions": {name: dict(settings) for name, settings in advertised.items()},
         "extensionsInfo": info,
     }
 
 
 class _OnInitialize:
-    """Advertise what a server speaks to a client of the ``initialize``
-    handshake too.
+    """Answer ``initialize`` with the capabilities an extension had before it
+    was one (``tasks``, in specification 2025-11-25).
 
-    ``capabilities.extensions`` is not in the schema of the revisions before
-    2026-07-28, and the SDK leaves it out of their ``initialize`` answer; the
-    extensions are negotiated there all the same, so the answer carries
-    them, with the capabilities an extension had before it was one.
+    The SDK advertises ``capabilities.extensions`` itself, in ``initialize``
+    as in ``server/discover``; what a revision named outside of it is not the
+    SDK's to know, and is added here.
     """
 
     def __init__(self, capabilities: Mapping[str, Any]) -> None:
-        self._added = {
-            name: value
-            for name, value in capabilities.items()
-            if name not in ("tools", "resources", "prompts", "logging", "completions")
-        }
+        self._added = dict(capabilities)
 
     async def __call__(self, ctx: Any, call_next: Any) -> Any:
         result = await call_next(ctx)
