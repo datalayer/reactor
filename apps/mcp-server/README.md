@@ -184,8 +184,8 @@ protocol.
 
 | MCP extension | Reactor Extension (entry point) | Its Plugin | Its Contribution Points | A server contributes |
 | --- | --- | --- | --- | --- |
-| Tasks `io.modelcontextprotocol/tasks` | `mcp-tasks` (`extensions.tasks`) | `TasksPlugin` | `mcp.tasks.stores` (`TASK_STORES`) | `@tool(task=…)`, a `TaskStore` |
-| Events `io.modelcontextprotocol/events` | `mcp-events` (`extensions.events`) | `EventsPlugin` | `mcp.events.types` (`EVENT_TYPES`), `mcp.events.logs` (`EVENT_LOGS`) | `EventType`, an `EventLog` |
+| Tasks `io.modelcontextprotocol/tasks` | `mcp-tasks` (`extensions.tasks`) | `TasksPlugin` | `mcp.tasks.stores` (`TASK_STORES`), `mcp.tasks.buses` (`TASK_BUSES`), `mcp.tasks.guards` (`TASK_GUARDS`) | `@tool(task=…)`, a `TaskStore`, a `Bus`, a guard |
+| Events `io.modelcontextprotocol/events` | `mcp-events` (`extensions.events`) | `EventsPlugin` | `mcp.events.types` (`EVENT_TYPES`), `mcp.events.logs` (`EVENT_LOGS`), `mcp.events.buses` (`EVENT_BUSES`) | `EventType`, an `EventLog`, a `Bus` |
 | Skills `io.modelcontextprotocol/skills` | `mcp-skills` (`extensions.skills`) | `SkillsPlugin` | `mcp.skills.sources` (`SKILLS`) | a directory, a `SkillDefinition` |
 | MCP Apps `io.modelcontextprotocol/ui` | `mcp-apps` (`extensions.apps`) | `AppsPlugin` | `mcp.ui.resources` (`UI_RESOURCES`) | `@tool(ui=…)`, `UiResource` |
 | Authorization metadata | `mcp-authorization` (`extensions.authorization`) | `AuthorizationPlugin` | `mcp.authorization.grants` (`GRANTS`) | `Grant` |
@@ -270,7 +270,46 @@ answer while the task waits. Tasks are kept in the process
 (`MemoryTaskStore`, bounded per owner); a deployment with several processes
 contributes its own `TaskStore` at `TASK_STORES`. A retried call carrying the
 same `_meta["io.datalayer/idempotency-key"]` is answered with the task it
-already made. Status is read by polling: no task notification is sent.
+already made.
+
+**A change of status is told to who follows the task**, beside the polling
+that answers the same. In the extension's shape the creator opens a
+`subscriptions/listen` stream that names its tasks and is sent the whole
+task, as `tasks/get` answers it:
+
+```json
+{"method": "subscriptions/listen", "params": {"notifications": {"taskIds": ["tsk_…"]}}}
+{"method": "notifications/subscriptions/acknowledged",
+ "params": {"notifications": {"taskIds": ["tsk_…"]}, "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}}
+{"method": "notifications/tasks",
+ "params": {"taskId": "tsk_…", "status": "completed", "result": {…}, "ttlMs": 900000,
+            "createdAt": "…", "lastUpdatedAt": "…", "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}}
+```
+
+The acknowledgement lists the tasks the caller holds (another's is left out,
+as one that never was); the state each is in is sent at once, so nothing
+between the call's answer and the listen is missed; the stream is closed
+with its result once every task it follows has ended. In specification
+2025-11-25 the connection that created a task is sent
+`notifications/tasks/status` with the task as `tasks/get` writes it there.
+Nobody waits for a client: a change is handed to a `Bus` and each stream
+sends it in its own time, the latest state of a task only. A stream follows
+64 tasks at most and a principal holds 16 of them (`TaskSettings`);
+`TaskSettings(notifications=False)` tells nothing.
+
+What a server built on the extension reaches for:
+
+| | |
+| --- | --- |
+| `TasksExtension.store` | The store of a built server, **as the host has it now**: one contributed at `TASK_STORES` after the server was made is the one in use. `bind_store(store)` puts another in its place. |
+| `TASK_GUARDS` | Callables `(record) -> bool` asked, after the owner and the tool's scopes, whether the caller of this request holds a task: on `tasks/get`, `tasks/result`, `tasks/update`, `tasks/cancel`, on each entry of `tasks/list` (the pages stay those of the whole list) and for each notification. A token narrowed to fewer scopes is refused there. |
+| `await task.bind(external_id)` | Says which record of the server's own the task stands for — a message, a job; kept on the record (`TaskRecord.external_id`) where the server's store reads it. |
+| `tasks.told(record)` | Tells who follows a task of a change made outside the extension (a store that reads a task's state from records of its own). |
+| `TASK_BUSES` | With several replicas: a `Bus` that carries a change to the streams of every replica. |
+| `extension.middleware` | What the host appends to each server it builds; a server made by hand appends it itself. |
+| `OnInitialize(capabilities)` | The middleware that adds to the answer of `initialize` what a revision named outside `capabilities.extensions`. |
+
+`tasks/list` is one server's: its cursor is a position in that server's list.
 
 ### Events
 
@@ -305,8 +344,73 @@ cursor}` — that the caller is in the audience of, with `hasMore`,
 poll without a cursor starts from now. Occurrences are kept in the process
 (`MemoryEventLog`: the last 10 000, a read examines a bounded stretch); a
 deployment contributes its own `EventLog` (`append`, `read`) at `EVENT_LOGS`.
-Delivery is poll: `events/stream` and `events/subscribe` (webhooks) are not
-served, and each type lists `poll` as its one delivery mode.
+`actor=` names who did it: in the audience or not, it is never told of its
+own act, by poll or pushed.
+
+**Pushed, to a client that asks for it.** Each type lists `poll` and `push`,
+and a client picks. `events/stream` is the poll with a wait in place of the
+interval — the same log, cursor, audience and `truncated` — on a request
+that stays open:
+
+```json
+{"id": 7, "method": "events/stream",
+ "params": {"name": "session.message", "arguments": {…}, "cursor": "…", "maxAgeMs": 300000, "heartbeatMs": 15000}}
+{"method": "notifications/events/active",
+ "params": {"cursor": "…", "truncated": false, "heartbeatMs": 15000, "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}}
+{"method": "notifications/events/event",
+ "params": {"eventId": "evt_…", "name": "session.message", "timestamp": "…", "data": {…}, "cursor": "…", "_meta": {…}}}
+{"method": "notifications/events/heartbeat", "params": {"cursor": "…", "_meta": {…}}}
+{"method": "notifications/events/terminated",
+ "params": {"error": {"code": -32024, "message": "Forbidden", "data": {"reason": "Access revoked"}}, "_meta": {…}}}
+{"id": 7, "result": {"resultType": "complete", "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}}
+```
+
+Without a cursor a stream starts from now; with one it is sent what came
+since, then each occurrence as it is published. A gap is said on the stream
+(`active` again, `truncated: true`, the position it resumed from) and
+delivery goes on. The client ends a subscription by closing the request
+(streamable HTTP) or cancelling it (stdio); a stream that ended, however it
+did, is opened again from the last cursor, on any replica. Refusals:
+`-32023` unknown type, `-32024` scopes not held, `-32025` too many streams
+(`data.limit: "subscriptions"`), `-32026` an endpoint that answers JSON
+alone (`json_response`), `-32021` a client that did not declare the
+extension. `EventSettings(push=False)` serves poll alone.
+
+Designed so that nothing a client does holds a publisher:
+
+- `publish` waits for the log and for nothing else. The occurrence is handed
+  to a `Bus`, which never waits, and walks the streams of that event type
+  only; each stream sends in a task of its own.
+- A stream holds `max_buffered_events` (256) at most. One that falls behind
+  holds none and reads the log from its cursor, as a poll would. One whose
+  client stopped reading (a write longer than `send_timeout_seconds`) is
+  ended, and the client resumes from its cursor.
+- A principal holds `max_subscriptions_per_principal` streams (16), a
+  process `max_subscriptions`.
+- No loop reads the log to feed a stream: a stream waits for a publish, and
+  for its heartbeat (30 s, a suggestion kept within 1 s and 60 s).
+
+**When a principal's standing changes**, the server ends its streams:
+
+```python
+from reactor_mcp_server.extensions.events import end_subscriptions
+
+end_subscriptions(Principal(subject=member), arguments={"session": uid}, reason="Left the team")
+```
+
+Each is told `notifications/events/terminated` and closed; opened again, it
+is authorized again as any request is. A stream also ends, with no error,
+with the token that opened it. Access is checked when a stream is opened
+(the type's scopes) and for every occurrence (its audience).
+
+**Several replicas.** A publish on one replica reaches the streams of
+another through the bus: a deployment contributes one `Bus` (`publish`,
+`subscribe`) at `EVENT_BUSES`, over a pub/sub of its own, carrying `Event`
+and `Revocation` as plain data; `MemoryBus`, the default, is this process.
+Its `publish` must not wait. A log whose order settles after the append
+sets `EventSettings(deliver_from_bus=False)`: the bus then only wakes a
+stream, which reads every occurrence from the log. Webhooks
+(`events/subscribe`, `events/unsubscribe`) are not served.
 
 ### Skills
 

@@ -36,6 +36,7 @@ from reactor_mcp_server import (
 )
 from reactor_mcp_server.extensions import events
 from reactor_mcp_server.extensions.events import (
+    EVENT_BUSES,
     EVENT_LOGS,
     EVENT_TYPES,
     EVENTS_EXTENSION,
@@ -120,7 +121,7 @@ class TestTheExtension:
                 "name": "session.message",
                 "title": "Session message",
                 "description": "A message was written in a session",
-                "delivery": ["poll"],
+                "delivery": ["poll", "push"],
                 "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}}},
                 "payloadSchema": {"type": "object", "properties": {"session": {"type": "string"}}},
             }
@@ -322,7 +323,7 @@ class TestTheReactorExtension:
         extension = events.extension()
         assert extension.manifest.name == "mcp-events"
         [(manifest, _plugin)] = extension.plugins
-        assert manifest.contribution_points == [EVENT_TYPES.id, EVENT_LOGS.id]
+        assert manifest.contribution_points == [EVENT_TYPES.id, EVENT_LOGS.id, EVENT_BUSES.id]
         assert manifest.activation_events == ["onContributionPoint:mcp.protocol.extensions"]
 
     def test_event_types_without_the_extension_are_refused(self) -> None:
