@@ -65,6 +65,8 @@ class Work(McpExtension):
     def __init__(self) -> None:
         self.gate = asyncio.Event()
         self.bound: list[str] = []
+        #: What ``waits`` says next; an empty message lets it end.
+        self.says: asyncio.Queue[str] = asyncio.Queue()
 
     def manifest(self) -> PluginManifest:
         return PluginManifest(name="work", version="1.0.0")
@@ -95,6 +97,15 @@ class Work(McpExtension):
         )
         await self.gate.wait()
         return f"answered {answers['ok']['action']}"
+
+    @tool(task="optional")
+    async def waits(self) -> str:
+        """Stays working, and says what it waits for."""
+        task = current_task()
+        assert task is not None
+        while message := await self.says.get():
+            await task.status(message)
+        return "went on"
 
     @tool(task="optional")
     async def deliver(self, message: str) -> str:
@@ -333,8 +344,101 @@ class TestTheExtension:
         assert hearing.nothing()
 
 
+    async def test_each_message_of_a_status_that_stays_is_told_once(self, caller: Caller) -> None:
+        server, work, protocol = made()
+        hearing = Hears()
+        async with connected(
+            server, MODERN, hearing=[hearing], message_handler=hearing.message_handler
+        ) as session:
+            task = await session.call("waits")
+            task_id = task["taskId"]
+            stream = session.open("subscriptions/listen", {"notifications": {"taskIds": [task_id]}})
+            assert await acknowledged(hearing) == [task_id]
+            now = await told(hearing)
+            assert now["status"] == "working" and "statusMessage" not in now
+            for message in ("waits for Ann", "it goes on", "waits for Bob"):
+                work.says.put_nowait(message)
+                said = await told(hearing)
+                assert (said["status"], said["statusMessage"]) == ("working", message)
+                # As tasks/get answers it, at every step.
+                got = await session.request("tasks/get", {"taskId": task_id})
+                assert said == {
+                    key: value for key, value in got.items() if key != "resultType"
+                } | {"_meta": said["_meta"]}
+                # The same message again is nothing new.
+                work.says.put_nowait(message)
+                await settle()
+                assert hearing.nothing()
+            work.says.put_nowait("")
+            done = await told(hearing)
+            assert (done["status"], text_of(done["result"])) == ("completed", "went on")
+            await asyncio.wait_for(stream, 5)
+        assert hearing.nothing()
+        assert protocol._last == {}  # noqa: SLF001
+
+    async def test_a_late_listener_is_sent_the_message_as_it_is_once(self, caller: Caller) -> None:
+        server, work, _ = made()
+        first, late = Hears(), Hears()
+        async with (
+            connected(
+                server, MODERN, hearing=[first], message_handler=first.message_handler
+            ) as session,
+            connected(
+                server, MODERN, hearing=[late], message_handler=late.message_handler
+            ) as again,
+        ):
+            task = await session.call("waits")
+            listen = {"notifications": {"taskIds": [task["taskId"]]}}
+            stream = session.open("subscriptions/listen", listen)
+            assert await acknowledged(first) == [task["taskId"]]
+            assert "statusMessage" not in await told(first)
+            work.says.put_nowait("waits for Ann")
+            assert (await told(first))["statusMessage"] == "waits for Ann"
+            work.says.put_nowait("waits for Bob")
+            assert (await told(first))["statusMessage"] == "waits for Bob"
+
+            # A stream opened after, as one opened again after a reconnection:
+            # the state as it is, once, and not what was said before.
+            later = again.open("subscriptions/listen", listen)
+            assert await acknowledged(late) == [task["taskId"]]
+            now = await told(late)
+            assert (now["status"], now["statusMessage"]) == ("working", "waits for Bob")
+            await settle()
+            assert late.nothing() and first.nothing()
+
+            work.says.put_nowait("it goes on")
+            assert (await told(first))["statusMessage"] == "it goes on"
+            assert (await told(late))["statusMessage"] == "it goes on"
+            work.says.put_nowait("")
+            assert (await told(first))["status"] == "completed"
+            assert (await told(late))["status"] == "completed"
+            await asyncio.wait_for(asyncio.gather(stream, later), 5)
+        assert first.nothing() and late.nothing()
+
+
 class TestSpecification2025:
     """The connection that created a task is sent ``notifications/tasks/status``."""
+
+    async def test_each_message_of_a_status_that_stays_is_told_once(self, caller: Caller) -> None:
+        server, work, _ = made()
+        hearing = Hears()
+        async with connected(server, LEGACY, hearing=[hearing]) as session:
+            created = await session.call("waits", task={})
+            task_id = created["task"]["taskId"]
+            for message in ("waits for Ann", "it goes on", "waits for Bob"):
+                work.says.put_nowait(message)
+                said = await told(hearing, STATUS)
+                assert (said["taskId"], said["status"]) == (task_id, "working")
+                assert said["statusMessage"] == message
+                got = await session.request("tasks/get", {"taskId": task_id})
+                assert got["statusMessage"] == message
+                work.says.put_nowait(message)
+                await settle()
+                assert hearing.nothing()
+            work.says.put_nowait("")
+            assert (await told(hearing, STATUS))["status"] == "completed"
+            await settle()
+        assert hearing.nothing()
 
     async def test_the_creator_is_told_and_polling_answers_the_same(self, caller: Caller) -> None:
         server, work, _ = made()
@@ -405,6 +509,58 @@ class TestTelling:
         # What is told is the record as it was: a later change is not in it.
         assert heard[0] is not record
         assert protocol._last == {}  # noqa: SLF001
+
+    async def test_a_new_message_of_the_same_status_is_told(self) -> None:
+        heard: list[Any] = []
+        bus = MemoryBus()
+        bus.subscribe(heard.append)
+        protocol = TasksProtocol(bus=bus)
+        record = TaskRecord(task_id="tsk_1")
+        for message in (None, "waits for Ann", "waits for Ann", "it goes on", "waits for Bob"):
+            record.status_message = message
+            protocol.told(record)
+        # The same pair twice is told once.
+        protocol.told(record)
+        assert [(item.status, item.status_message) for item in heard] == [
+            ("working", None),
+            ("working", "waits for Ann"),
+            ("working", "it goes on"),
+            ("working", "waits for Bob"),
+        ]
+        # A message said before is new again after another.
+        record.status_message = "waits for Ann"
+        protocol.told(record)
+        assert heard[-1].status_message == "waits for Ann" and len(heard) == 5
+        assert protocol._last == {"tsk_1": ("working", "waits for Ann")}  # noqa: SLF001
+
+    async def test_an_end_is_told_once_whatever_it_says_after(self) -> None:
+        heard: list[Any] = []
+        bus = MemoryBus()
+        bus.subscribe(heard.append)
+        protocol = TasksProtocol(bus=bus)
+        record = TaskRecord(task_id="tsk_1", status_message="waits for Ann")
+        protocol.told(record)
+        record.status, record.status_message = "failed", "out of memory"
+        protocol.told(record)
+        protocol.told(record)
+        record.status_message = "said again, otherwise"
+        protocol.told(record)
+        assert [(item.status, item.status_message) for item in heard] == [
+            ("working", "waits for Ann"),
+            ("failed", "out of memory"),
+        ]
+        assert protocol._last == {}  # noqa: SLF001
+
+    async def test_nothing_is_told_when_notifications_are_off(self) -> None:
+        heard: list[Any] = []
+        bus = MemoryBus()
+        bus.subscribe(heard.append)
+        protocol = TasksProtocol(TaskSettings(notifications=False), bus=bus)
+        record = TaskRecord(task_id="tsk_1", status_message="waits for Ann")
+        protocol.told(record)
+        record.status_message = "waits for Bob"
+        protocol.told(record)
+        assert heard == [] and protocol._last == {}  # noqa: SLF001
 
     async def test_a_server_tells_of_a_change_made_elsewhere(self) -> None:
         heard: list[Any] = []

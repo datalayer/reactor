@@ -8,6 +8,21 @@
 
 What changed in `reactor_mcp_server`, newest first.
 
+## 1.5.16
+
+### A new message of a status that stays is told
+
+- A task that stays `working` and says something new (`Task.status`, or a
+  record handed to `TasksProtocol.told` / `tasks.told`) is told to who
+  follows it: `notifications/tasks` on a `subscriptions/listen` stream,
+  `notifications/tasks/status` to a 2025-11-25 creator. Before, only the
+  first message of a status was told, and a listener kept it until the
+  task ended; `tasks/get` was right at every step.
+- What is compared is the pair, status and status message: the same pair
+  twice is told once, and an end is told once whatever is said after. A
+  stream opened later is sent the state as it is, once.
+- Nothing is read or written more for it.
+
 ## 1.5.15
 
 ### Events are pushed to a client that asks for it
