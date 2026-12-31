@@ -119,6 +119,11 @@ class McpHost:
     _built: dict[tuple[Optional[str], str], BuiltServer] = field(
         default_factory=dict, init=False
     )
+    #: What `describe_extensions` answered, per tenant, with the revision it
+    #: was read at.
+    _described: dict[Optional[str], tuple[int, Mapping[str, Any]]] = field(
+        default_factory=dict, init=False
+    )
     #: Bumped whenever a built server may be stale — an extension added, the
     #: cache dropped — so whatever holds an application made from one (the
     #: router) knows to make it again.
@@ -303,6 +308,33 @@ class McpHost:
         the server and kept with it.
         """
         return self.build(selection, tenant_id=tenant_id).protocol
+
+    def describe_extensions(self, tenant_id: Optional[str] = None) -> Mapping[str, Any]:
+        """The extensions this host speaks, building no server.
+
+        ``extensions`` (identifier → settings) and ``extensionsInfo``, as
+        :meth:`describe_protocol` answers them, read from what is contributed:
+        no toolset is woken, so a document served before a client has a token
+        (a server card) can say them. Kept until the registrations change.
+        """
+        kept = self._described.get(tenant_id)
+        if kept is not None and kept[0] == self.revision:
+            return kept[1]
+        protocols = self.protocol_extensions(tenant_id)
+        specs = self.offered_tools(None, tenant_id)
+        self._checked(specs, protocols, tenant_id)
+        build = ProtocolBuild(host=self, tenant_id=tenant_id, tools=tuple(specs))
+        extensions: dict[str, Any] = {}
+        info: dict[str, Any] = {}
+        for protocol in protocols:
+            extension = protocol.extension(build)
+            if extension is not None:
+                extensions[extension.identifier] = dict(extension.settings() or {})
+            for identifier, card in protocol.cards(build).items():
+                info[identifier] = dict(card)
+        described = {"extensions": extensions, "extensionsInfo": info}
+        self._described[tenant_id] = (self.revision, described)
+        return described
 
     def check(self, tenant_id: Optional[str] = None) -> None:
         """Refuse now what building a server would refuse, building nothing.
@@ -733,9 +765,8 @@ def _protocol(
     capabilities.update(earlier)
     info: dict[str, Any] = {}
     for protocol in protocols:
-        card = protocol.card(build)
-        if card:
-            info[protocol.identifier] = dict(card)
+        for identifier, card in protocol.cards(build).items():
+            info[identifier] = dict(card)
     return {
         "name": server.name,
         "title": server.title,

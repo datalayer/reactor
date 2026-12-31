@@ -207,6 +207,12 @@ class ProtocolExtension:
         connects (``remotes[].extensionsInfo[identifier]``). Empty: nothing."""
         return {}
 
+    def cards(self, build: ProtocolBuild) -> Mapping[str, Mapping[str, Any]]:
+        """The same, by identifier: for an extension that publishes under
+        more than its own (a grant each, for authorization)."""
+        card = self.card(build)
+        return {self.identifier: card} if card else {}
+
 
 class _SdkExtension(ProtocolExtension):
     """An SDK ``Extension`` contributed as it is: served on every server."""

@@ -56,6 +56,8 @@ mcp-tasks = "reactor_mcp_server.extensions.tasks:extension"
 mcp-events = "reactor_mcp_server.extensions.events:extension"
 mcp-skills = "reactor_mcp_server.extensions.skills:extension"
 mcp-apps = "reactor_mcp_server.extensions.apps:extension"
+mcp-authorization = "reactor_mcp_server.extensions.authorization:extension"
+mcp-discovery = "reactor_mcp_server.extensions.discovery:extension"
 
 [project.urls]
 Homepage = "https://datalayer.ai"
