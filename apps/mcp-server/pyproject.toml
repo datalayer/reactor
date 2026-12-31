@@ -44,6 +44,7 @@ reactor-mcp-server = "reactor_mcp_server.__main__:main"
 # The MCP extensions this package ships, each a reactor extension a host
 # loads by name (`load_extensions(["mcp-tasks", ...])`).
 mcp-tasks = "reactor_mcp_server.extensions.tasks:extension"
+mcp-events = "reactor_mcp_server.extensions.events:extension"
 
 [project.urls]
 Homepage = "https://datalayer.ai"
